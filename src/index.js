@@ -17,6 +17,9 @@
  *   GET    /           -> basic info page
  */
 
+// Prefer IPv4 when a hostname has both: some hosts can't reach IPv6.
+require("dns").setDefaultResultOrder("ipv4first");
+
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
@@ -31,9 +34,47 @@ app.set("trust proxy", 1);
 // Database SSL is controlled explicitly (never by the PGSSLMODE env var):
 //   DB_SSL=true   -> use SSL (Neon, Supabase, Render's *external* DB URL)
 //   anything else -> no SSL (Render/Railway *internal* DB URLs, local dev)
+// Clean up the connection string: dashboards often add stray spaces,
+// newlines or quotes when pasting, and node-postgres can choke on the
+// libpq-only "channel_binding" parameter that Neon adds to its URLs.
+function cleanDatabaseUrl(raw) {
+  let s = String(raw || "").trim().replace(/^['"]|['"]$/g, "").trim();
+  if (!s) return s;
+  try {
+    const u = new URL(s);
+    u.searchParams.delete("channel_binding");
+    u.searchParams.delete("sslmode"); // SSL is decided by DB_SSL below
+    return u.toString();
+  } catch {
+    return s;
+  }
+}
+const DATABASE_URL = cleanDatabaseUrl(process.env.DATABASE_URL);
+const useSsl =
+  process.env.DB_SSL === "true" ||
+  (process.env.DB_SSL !== "false" && /neon\.tech|supabase|sslmode=require/i.test(String(process.env.DATABASE_URL)));
+
+// Show which host we connect to (never the password) so logs are useful.
+try {
+  const u = new URL(DATABASE_URL);
+  console.log(`Database host: ${u.hostname}  db: ${u.pathname.slice(1)}  ssl: ${useSsl}`);
+} catch {
+  console.error("DATABASE_URL is missing or not a valid URL");
+}
+
+// Some errors (e.g. AggregateError from failed IPv4+IPv6 attempts) have
+// an empty .message, which made the old logs say nothing at all.
+function describeError(err) {
+  if (!err) return "unknown error";
+  const parts = [err.message, err.code, err.address && `${err.address}:${err.port}`].filter(Boolean);
+  if (Array.isArray(err.errors)) parts.push(...err.errors.map(describeError));
+  return parts.join(" | ") || String(err);
+}
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DB_SSL === "true" ? { rejectUnauthorized: false } : false,
+  connectionString: DATABASE_URL,
+  connectionTimeoutMillis: 15000,
+  ssl: useSsl ? { rejectUnauthorized: false } : false,
   max: 10,
 });
 
@@ -149,12 +190,14 @@ app.get("/search", async (req, res) => {
 app.get("/rryyt", async (req, res) => {
   let keyCount = null;
   let dbConnected = false;
+  let dbError = null;
   try {
     const result = await pool.query("SELECT COUNT(*) FROM kv_store");
     keyCount = result.rows[0].count;
     dbConnected = true;
   } catch (err) {
     dbConnected = false;
+    dbError = describeError(err);
   }
 
   res.status(200).json({
@@ -163,6 +206,7 @@ app.get("/rryyt", async (req, res) => {
     dbReady,
     dbConnected,
     keyCount,
+    dbError,
     fileStorageConfigured: storageConfigured(),
     maxFileBytes: MAX_FILE_BYTES,
     uptimeSeconds: Math.floor(process.uptime()),
@@ -199,7 +243,7 @@ app.listen(PORT, async () => {
     try {
       await initDb();
     } catch (err) {
-      console.error(`Failed to initialize database (attempt ${attempt}):`, err.message);
+      console.error(`Failed to initialize database (attempt ${attempt}):`, describeError(err));
       await new Promise((r) => setTimeout(r, Math.min(30000, attempt * 3000)));
     }
   }
