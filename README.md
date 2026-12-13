@@ -75,6 +75,8 @@ A `/kv` write that fails because the database is full returns `507`.
 |------|---------|
 | `DATABASE_URL` | Postgres connection string |
 | `DB_SSL` | `true` to use SSL to the database (Neon/Supabase), otherwise off |
+| `GMAIL_APP_PASSWORD` | Gmail app password for login-link emails (sent from `GMAIL_USER`) |
+| `GMAIL_USER` | sending Gmail address, default `moonhpro4@gmail.com` |
 | `MAX_FILE_BYTES` | default 2147483648 (2 GB) |
 | `FILE_CHUNK_BYTES` | upload chunk size, default 8 MB |
 | `FILE_TTL_HOURS` | delete files nobody downloaded after this, default 168 (7 days) |
