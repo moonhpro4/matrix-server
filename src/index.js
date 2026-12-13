@@ -129,6 +129,9 @@ app.delete("/kv/:key", async (req, res) => {
   }
 });
 
+// The official account can message people but must never show up in lookups.
+const HIDDEN_USER_KEY = "user:matrix.open.app:matrix";
+
 app.get("/search", async (req, res) => {
   const q = (req.query.q || "").toString().trim().toLowerCase();
   if (!q) return res.status(200).json({ results: [] });
@@ -140,8 +143,9 @@ app.get("/search", async (req, res) => {
       `SELECT key FROM kv_store
        WHERE key LIKE 'user:%'
        AND split_part(key, ':', 3) LIKE $1
+       AND key <> $2
        LIMIT 20`,
-      [`%${q}%`]
+      [`%${q}%`, HIDDEN_USER_KEY]
     );
 
     const identities = result.rows.map((row) => {
@@ -170,7 +174,9 @@ app.get("/subdomain/:name/members", async (req, res) => {
       `SELECT key FROM kv_store WHERE left(key, $2) = $1 LIMIT 51`,
       [prefix, prefix.length]
     );
-    const members = result.rows.map((row) => `${row.key.slice(prefix.length)}@${name}`);
+    const members = result.rows
+      .filter((row) => row.key !== HIDDEN_USER_KEY)
+      .map((row) => `${row.key.slice(prefix.length)}@${name}`);
     res.status(200).json({ subdomain: name, members: members.slice(0, 50), more: members.length > 50 });
   } catch (err) {
     console.error("GET /subdomain/:name/members error:", err);
