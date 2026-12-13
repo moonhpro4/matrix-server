@@ -36,32 +36,37 @@ No authentication, no rate limits, no cost — that's the point. Use it for anyt
 
 MIT — do anything you want with it.
 
-## Large files (up to 1 GB)
+## Files (up to 2 GB): send, deliver, forget
 
-Files never pass through the server. `POST /files/init` returns a short-lived
-presigned URL for an S3-compatible bucket and the client uploads straight to
-it, so a small free host can handle 1 GB files.
+Files are not hosted. The sender uploads to this server's own disk in chunks,
+the recipient's app downloads the file straight away and confirms, and the
+server deletes its copy. The file then only exists on the two phones. Nothing
+goes to the database except a small metadata row while the file is in transit.
 
 | Step | Request | Result |
 |------|---------|--------|
-| 1 | `POST /files/init` `{"filename","mimetype","size"}` | `{fileId, uploadUrl, uploadHeaders, expiresIn, maxBytes}` |
-| 2 | `PUT <uploadUrl>` with the raw bytes and `uploadHeaders` | 200 from the bucket |
-| 3 | `POST /files/:id/complete` | checks the stored size matches, marks complete |
-| 4 | `GET /files/:id` or `GET /files/:id/download` | metadata + fresh download URL / 302 redirect |
-| 5 | `DELETE /files/:id` | removes the file |
+| 1 | `POST /files/init` `{"filename","mimetype","size"}` | `{fileId, chunkSize, maxBytes}` |
+| 2 | `PUT /files/:id/chunk?offset=N` raw bytes, repeat | `{received, size}` (`GET /files/:id/status` to resume) |
+| 3 | `POST /files/:id/complete` | checks the size, marks it ready |
+| 4 | `GET /files/:id/download` | the bytes (Range supported) |
+| 5 | `POST /files/:id/ack` | recipient has it, server deletes it |
+
+`DELETE /files/:id` cancels. Files nobody downloads are deleted after
+`FILE_TTL_HOURS`. On a free host the disk is wiped on redeploy, so files still
+waiting are lost and the app asks the sender to resend.
 
 Chat messages should only store `{fileId, filename, mimetype, size}`, not the file.
 `/kv` values are capped at `KV_BODY_LIMIT` (default 50 MB) because they are held in RAM.
+A `/kv` write that fails because the database is full returns `507`.
 
 ## Deploy on Render (free)
 
 1. Create a Postgres database. Free Render Postgres expires after 30 days, so a
    permanent free database such as Neon or Supabase is a better fit. Copy its
    connection string.
-2. Create a Cloudflare R2 bucket (private) and an API token with Object Read & Write.
-3. Render dashboard -> New -> Blueprint -> select this repo. Fill in the prompted
+2. Render dashboard -> New -> Blueprint -> select this repo. Fill in the prompted
    variables (see `render.yaml`).
-4. Open `https://<your-service>.onrender.com/rryyt` - `dbConnected` and
+3. Open `https://<your-service>.onrender.com/rryyt` - `dbConnected` and
    `fileStorageConfigured` should both be `true`.
 
 ### Environment variables
@@ -70,12 +75,9 @@ Chat messages should only store `{fileId, filename, mimetype, size}`, not the fi
 |------|---------|
 | `DATABASE_URL` | Postgres connection string |
 | `DB_SSL` | `true` to use SSL to the database (Neon/Supabase), otherwise off |
-| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | file storage |
-| `S3_REGION` | default `auto` (R2) |
-| `S3_FORCE_PATH_STYLE` | `true` for MinIO-style endpoints |
-| `MAX_FILE_BYTES` | default 1073741824 (1 GB) |
-| `FILE_INIT_LIMIT_PER_HOUR` | per-IP upload limit, default 30 |
+| `MAX_FILE_BYTES` | default 2147483648 (2 GB) |
+| `FILE_CHUNK_BYTES` | upload chunk size, default 8 MB |
+| `FILE_TTL_HOURS` | delete files nobody downloaded after this, default 168 (7 days) |
+| `FILE_DIR` | where files wait for pickup, default the system temp folder |
+| `FILE_INIT_LIMIT_PER_HOUR` | per-IP upload limit, default 60 |
 | `KV_BODY_LIMIT` | max size of a `/kv` value, default `50mb` |
-
-Browser clients that upload directly need a CORS rule on the bucket allowing
-`PUT`/`GET` with the `Content-Type` header. Native apps do not.
