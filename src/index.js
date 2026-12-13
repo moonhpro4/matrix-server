@@ -15,6 +15,7 @@
  *   POST   /files/init (+ chunk/complete/download/ack, see files.js)
  *                      -> file relay: held on this server only until the
  *                         recipient downloads it, then deleted
+ *   POST   /auth/magic-link -> emails a one-time login link (Gmail SMTP)
  *   GET    /rryyt      -> live status page for the real running backend
  *   GET    /           -> basic info page
  */
@@ -26,6 +27,7 @@ const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
 const { createFilesRouter, storageConfigured, diskInfo, MAX_FILE_BYTES } = require("./files");
+const { createEmailRouter, emailConfigured } = require("./email");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -91,6 +93,7 @@ app.use(cors());
 
 // File relay (see files.js): chunks are streamed to disk, never held in RAM.
 app.use("/files", createFilesRouter(pool));
+app.use("/auth", createEmailRouter(pool));
 
 // The plain key-value API holds whole values in RAM, so keep its cap
 // modest (a 512 MB free host cannot buffer a 1 GB body). Raise it only
@@ -239,6 +242,7 @@ app.get("/rryyt", async (req, res) => {
     fileStorageConfigured: storageConfigured(),
     fileStorage: "relay on this server (deleted after the recipient downloads)",
     diskFreeBytes: diskInfo().freeBytes,
+    emailConfigured: emailConfigured(),
     maxFileBytes: MAX_FILE_BYTES,
     uptimeSeconds: Math.floor(process.uptime()),
     poweredBy: "https://github.com/moonhpro4/matrix-server",
@@ -257,6 +261,7 @@ app.get("/", (req, res) => {
       "DELETE /kv/:key",
       "GET /search?q=",
       "GET /subdomain/:name/members",
+      "POST /auth/magic-link",
       "POST /files/init",
       "PUT /files/:id/chunk?offset=",
       "GET /files/:id/status",
