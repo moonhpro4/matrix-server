@@ -1,73 +1,51 @@
-/**
- * File storage for Matrix Server.
- *
- * Big files (up to 1 GB by default) are NEVER sent through this server.
- * The server only hands out short-lived presigned URLs for an
- * S3-compatible bucket (Cloudflare R2, Backblaze B2, AWS S3, MinIO...),
- * and the app uploads/downloads directly to/from the bucket. That keeps
- * RAM use tiny (important on a 512 MB free host) and bandwidth off the
- * host's quota.
- *
- * Flow:
- *   1. POST /files/init            {filename, mimetype, size}
- *        -> {fileId, uploadUrl, uploadHeaders, expiresIn, maxBytes}
- *   2. App PUTs the raw bytes to uploadUrl with uploadHeaders.
- *   3. POST /files/:id/complete    -> verifies the object exists and the
- *                                     size matches, marks it complete.
- *   4. GET  /files/:id             -> JSON metadata + fresh download URL
- *      GET  /files/:id/download    -> 302 redirect to the download URL
- *   5. DELETE /files/:id           -> removes object + metadata
- */
 
 const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const express = require("express");
-const {
-  S3Client,
-  PutObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  DeleteObjectCommand,
-} = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const { Transform } = require("stream");
+const { pipeline } = require("stream/promises");
 
-const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES || 1024 * 1024 * 1024); // 1 GB
-const UPLOAD_URL_TTL = 2 * 60 * 60; // seconds — slow phone uploads of big files
-const DOWNLOAD_URL_TTL = 60 * 60;
-const INIT_LIMIT_PER_HOUR = Number(process.env.FILE_INIT_LIMIT_PER_HOUR || 30);
+const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES || 2 * 1024 * 1024 * 1024); // 2 GB
+const CHUNK_BYTES = Number(process.env.FILE_CHUNK_BYTES || 8 * 1024 * 1024); // 8 MB
+const FILE_TTL_MS = Number(process.env.FILE_TTL_HOURS || 24 * 7) * 3600 * 1000;
+const INIT_LIMIT_PER_HOUR = Number(process.env.FILE_INIT_LIMIT_PER_HOUR || 60);
+const FILE_DIR = process.env.FILE_DIR || path.join(os.tmpdir(), "matrix-files");
+// Keep this much disk free so the server itself never runs out of space.
+const DISK_RESERVE_BYTES = Number(process.env.FILE_DISK_RESERVE_BYTES || 256 * 1024 * 1024);
+
+fs.mkdirSync(FILE_DIR, { recursive: true });
+
+const metaKey = (id) => `filemeta:${id}`;
+const filePath = (id) => path.join(FILE_DIR, id);
+const ID_RE = /^[a-f0-9]{32}$/;
 
 function storageConfigured() {
-  return Boolean(
-    process.env.S3_ENDPOINT &&
-      process.env.S3_BUCKET &&
-      process.env.S3_ACCESS_KEY_ID &&
-      process.env.S3_SECRET_ACCESS_KEY
-  );
-}
-
-let _client = null;
-function s3() {
-  if (!_client) {
-    _client = new S3Client({
-      region: process.env.S3_REGION || "auto",
-      endpoint: process.env.S3_ENDPOINT,
-      forcePathStyle: process.env.S3_FORCE_PATH_STYLE === "true",
-      credentials: {
-        accessKeyId: process.env.S3_ACCESS_KEY_ID,
-        secretAccessKey: process.env.S3_SECRET_ACCESS_KEY,
-      },
-      // Newer SDK versions add checksum params that some S3-compatible
-      // services reject; only send them when a service requires it.
-      requestChecksumCalculation: "WHEN_REQUIRED",
-      responseChecksumValidation: "WHEN_REQUIRED",
-    });
+  try {
+    fs.accessSync(FILE_DIR, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
   }
-  return _client;
 }
 
-const bucket = () => process.env.S3_BUCKET;
-const objectKey = (id) => `files/${id}`;
-const metaKey = (id) => `filemeta:${id}`;
-const ID_RE = /^[a-f0-9]{32}$/;
+function diskInfo() {
+  try {
+    const s = fs.statfsSync(FILE_DIR);
+    return { freeBytes: s.bavail * s.bsize, totalBytes: s.blocks * s.bsize };
+  } catch {
+    return { freeBytes: null, totalBytes: null };
+  }
+}
+
+function sizeOnDisk(id) {
+  try {
+    return fs.statSync(filePath(id)).size;
+  } catch {
+    return -1; // missing
+  }
+}
 
 function cleanFilename(name) {
   const base = String(name || "file").split(/[\\/]/).pop().replace(/[\u0000-\u001f"]/g, "").trim();
@@ -81,8 +59,7 @@ function cleanMime(m) {
     : "application/octet-stream";
 }
 
-// Tiny in-memory per-IP limiter for /files/init (open server, so this
-// stops one client from filling the free bucket in minutes).
+// Tiny in-memory per-IP limiter for /files/init (open server).
 const hits = new Map();
 function initRateLimit(req, res, next) {
   const now = Date.now();
@@ -95,27 +72,11 @@ function initRateLimit(req, res, next) {
   hits.set(ip, recent);
   next();
 }
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, ts] of hits) {
-    const recent = ts.filter((t) => now - t < 3600 * 1000);
-    if (recent.length) hits.set(ip, recent);
-    else hits.delete(ip);
-  }
-}, 10 * 60 * 1000).unref();
 
 function createFilesRouter(pool) {
   const router = express.Router();
-  router.use(express.json({ limit: "10kb" }));
-
-  router.use((req, res, next) => {
-    if (!storageConfigured()) {
-      return res.status(503).json({
-        error: "File storage is not configured on this server (set the S3_* environment variables)",
-      });
-    }
-    next();
-  });
+  const json = express.json({ limit: "10kb" });
+  const uploading = new Set(); // one chunk upload at a time per file
 
   async function getMeta(id) {
     const r = await pool.query("SELECT value FROM kv_store WHERE key = $1", [metaKey(id)]);
@@ -128,8 +89,45 @@ function createFilesRouter(pool) {
       [metaKey(id), JSON.stringify(meta)]
     );
   }
+  async function removeFile(id) {
+    await fs.promises.rm(filePath(id), { force: true });
+    await pool.query("DELETE FROM kv_store WHERE key = $1", [metaKey(id)]);
+  }
 
-  router.post("/init", initRateLimit, async (req, res) => {
+  // Delete files nobody picked up, and disk files with no metadata.
+  async function sweep() {
+    try {
+      const r = await pool.query("SELECT key, value FROM kv_store WHERE key LIKE 'filemeta:%'");
+      const known = new Set();
+      for (const row of r.rows) {
+        const id = row.key.slice("filemeta:".length);
+        let meta = null;
+        try { meta = JSON.parse(row.value); } catch {}
+        if (!meta || Date.now() - (meta.createdAt || 0) > FILE_TTL_MS) {
+          await removeFile(id);
+        } else {
+          known.add(id);
+        }
+      }
+      for (const name of await fs.promises.readdir(FILE_DIR)) {
+        if (!known.has(name)) await fs.promises.rm(filePath(name), { force: true });
+      }
+    } catch (err) {
+      console.error("file sweep error:", err.message);
+    }
+  }
+  setTimeout(sweep, 60 * 1000).unref();
+  setInterval(sweep, 60 * 60 * 1000).unref();
+
+  function checkId(req, res) {
+    if (!ID_RE.test(req.params.id)) {
+      res.status(400).json({ error: "bad id" });
+      return false;
+    }
+    return true;
+  }
+
+  router.post("/init", json, initRateLimit, async (req, res) => {
     try {
       const size = Number(req.body && req.body.size);
       if (!Number.isInteger(size) || size < 1) {
@@ -138,57 +136,106 @@ function createFilesRouter(pool) {
       if (size > MAX_FILE_BYTES) {
         return res.status(413).json({ error: `File too large (max ${MAX_FILE_BYTES} bytes)` });
       }
-      const filename = cleanFilename(req.body.filename);
-      const mimetype = cleanMime(req.body.mimetype);
+      const { freeBytes } = diskInfo();
+      if (freeBytes !== null && freeBytes - DISK_RESERVE_BYTES < size) {
+        return res.status(507).json({ error: "The server is out of space right now. Try again later." });
+      }
       const id = crypto.randomBytes(16).toString("hex");
-
-      // Content-Type and Content-Length are part of the signature, so the
-      // upload must match what was declared here — it can't be used to
-      // push a bigger file than the limit allows.
-      const uploadUrl = await getSignedUrl(
-        s3(),
-        new PutObjectCommand({
-          Bucket: bucket(),
-          Key: objectKey(id),
-          ContentType: mimetype,
-          ContentLength: size,
-        }),
-        {
-          expiresIn: UPLOAD_URL_TTL,
-          signableHeaders: new Set(["content-type", "content-length"]),
-        }
-      );
-
-      await setMeta(id, { filename, mimetype, size, createdAt: Date.now(), complete: false });
-      res.status(200).json({
-        fileId: id,
-        uploadUrl,
-        uploadMethod: "PUT",
-        uploadHeaders: { "Content-Type": mimetype },
-        expiresIn: UPLOAD_URL_TTL,
-        maxBytes: MAX_FILE_BYTES,
+      await fs.promises.writeFile(filePath(id), Buffer.alloc(0));
+      await setMeta(id, {
+        filename: cleanFilename(req.body.filename),
+        mimetype: cleanMime(req.body.mimetype),
+        size,
+        createdAt: Date.now(),
+        complete: false,
       });
+      res.status(200).json({ fileId: id, chunkSize: CHUNK_BYTES, maxBytes: MAX_FILE_BYTES });
     } catch (err) {
       console.error("POST /files/init error:", err);
       res.status(500).json({ error: err.message });
     }
   });
 
+  router.get("/:id/status", async (req, res) => {
+    if (!checkId(req, res)) return;
+    try {
+      const meta = await getMeta(req.params.id);
+      const onDisk = sizeOnDisk(req.params.id);
+      if (!meta || onDisk < 0) return res.status(410).json({ error: "gone" });
+      res.status(200).json({ received: onDisk, size: meta.size, complete: !!meta.complete });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Streams the chunk straight to disk: never buffered in memory.
+  router.put("/:id/chunk", async (req, res) => {
+    if (!checkId(req, res)) return;
+    const id = req.params.id;
+    if (uploading.has(id)) return res.status(409).json({ error: "another chunk is uploading" });
+    uploading.add(id);
+    const done = () => uploading.delete(id);
+    try {
+      const meta = await getMeta(id);
+      const onDisk = sizeOnDisk(id);
+      if (!meta || onDisk < 0) {
+        done();
+        return res.status(410).json({ error: "gone" });
+      }
+      if (meta.complete) {
+        done();
+        return res.status(409).json({ error: "already complete" });
+      }
+      const offset = Number(req.query.offset);
+      if (offset !== onDisk) {
+        // Client is out of step (e.g. a retried chunk): tell it where to resume.
+        done();
+        req.resume();
+        return res.status(409).json({ error: "wrong offset", received: onDisk });
+      }
+      const maxThisChunk = Math.min(CHUNK_BYTES, meta.size - onDisk);
+      let got = 0;
+      const limiter = new Transform({
+        transform(buf, _enc, cb) {
+          got += buf.length;
+          if (got > maxThisChunk) {
+            const e = new Error("chunk too large");
+            e.status = 413;
+            return cb(e);
+          }
+          cb(null, buf);
+        },
+      });
+      try {
+        await pipeline(req, limiter, fs.createWriteStream(filePath(id), { flags: "a" }));
+      } catch (err) {
+        // Roll back to the last good size so the client can resume cleanly.
+        await fs.promises.truncate(filePath(id), onDisk).catch(() => {});
+        done();
+        if (!res.headersSent) {
+          res.status(err.status || 500).json({ error: err.message, received: onDisk });
+        }
+        if (err.status === 413) req.resume();
+        return;
+      }
+      done();
+      res.status(200).json({ received: sizeOnDisk(id), size: meta.size });
+    } catch (err) {
+      done();
+      console.error("PUT /files/:id/chunk error:", err);
+      if (!res.headersSent) res.status(500).json({ error: err.message });
+    }
+  });
+
   router.post("/:id/complete", async (req, res) => {
+    if (!checkId(req, res)) return;
     try {
       const id = req.params.id;
-      if (!ID_RE.test(id)) return res.status(400).json({ error: "bad id" });
       const meta = await getMeta(id);
-      if (!meta) return res.status(404).json({ error: "unknown file" });
-      let head;
-      try {
-        head = await s3().send(new HeadObjectCommand({ Bucket: bucket(), Key: objectKey(id) }));
-      } catch (e) {
-        return res.status(409).json({ error: "upload not found in storage yet" });
-      }
-      if (Number(head.ContentLength) !== meta.size) {
-        await s3().send(new DeleteObjectCommand({ Bucket: bucket(), Key: objectKey(id) })).catch(() => {});
-        return res.status(409).json({ error: "uploaded size does not match declared size" });
+      const onDisk = sizeOnDisk(id);
+      if (!meta || onDisk < 0) return res.status(410).json({ error: "gone" });
+      if (onDisk !== meta.size) {
+        return res.status(409).json({ error: "upload is not finished", received: onDisk, size: meta.size });
       }
       meta.complete = true;
       await setMeta(id, meta);
@@ -199,58 +246,48 @@ function createFilesRouter(pool) {
     }
   });
 
-  async function downloadUrl(id, meta) {
-    return getSignedUrl(
-      s3(),
-      new GetObjectCommand({
-        Bucket: bucket(),
-        Key: objectKey(id),
-        ResponseContentType: meta.mimetype,
-        ResponseContentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(meta.filename)}`,
-      }),
-      { expiresIn: DOWNLOAD_URL_TTL }
-    );
-  }
-
   router.get("/:id", async (req, res) => {
+    if (!checkId(req, res)) return;
     try {
-      const id = req.params.id;
-      if (!ID_RE.test(id)) return res.status(400).json({ error: "bad id" });
-      const meta = await getMeta(id);
-      if (!meta || !meta.complete) return res.status(404).json({ error: "not found" });
-      res.status(200).json({
-        fileId: id,
-        filename: meta.filename,
-        mimetype: meta.mimetype,
-        size: meta.size,
-        url: await downloadUrl(id, meta),
-        expiresIn: DOWNLOAD_URL_TTL,
-      });
+      const meta = await getMeta(req.params.id);
+      if (!meta || !meta.complete || sizeOnDisk(req.params.id) < 0) return res.status(410).json({ error: "gone" });
+      res.status(200).json({ fileId: req.params.id, filename: meta.filename, mimetype: meta.mimetype, size: meta.size });
     } catch (err) {
-      console.error("GET /files/:id error:", err);
       res.status(500).json({ error: err.message });
     }
   });
 
   router.get("/:id/download", async (req, res) => {
+    if (!checkId(req, res)) return;
     try {
       const id = req.params.id;
-      if (!ID_RE.test(id)) return res.status(400).send("bad id");
       const meta = await getMeta(id);
-      if (!meta || !meta.complete) return res.status(404).send("Not found");
-      res.redirect(302, await downloadUrl(id, meta));
+      if (!meta || !meta.complete || sizeOnDisk(id) !== meta.size) {
+        return res.status(410).send("This file is no longer on the server. Ask the sender to resend it.");
+      }
+      res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(meta.filename)}`);
+      res.sendFile(filePath(id), { headers: { "Content-Type": meta.mimetype }, acceptRanges: true, dotfiles: "allow" });
     } catch (err) {
       console.error("GET /files/:id/download error:", err);
-      res.status(500).send("Server error: " + err.message);
+      if (!res.headersSent) res.status(500).send("Server error: " + err.message);
+    }
+  });
+
+  // The recipient has the file: delete the server's copy.
+  router.post("/:id/ack", async (req, res) => {
+    if (!checkId(req, res)) return;
+    try {
+      await removeFile(req.params.id);
+      res.status(200).json({ deleted: true });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
     }
   });
 
   router.delete("/:id", async (req, res) => {
+    if (!checkId(req, res)) return;
     try {
-      const id = req.params.id;
-      if (!ID_RE.test(id)) return res.status(400).json({ error: "bad id" });
-      await s3().send(new DeleteObjectCommand({ Bucket: bucket(), Key: objectKey(id) })).catch(() => {});
-      await pool.query("DELETE FROM kv_store WHERE key = $1", [metaKey(id)]);
+      await removeFile(req.params.id);
       res.status(200).send("OK");
     } catch (err) {
       console.error("DELETE /files/:id error:", err);
@@ -261,4 +298,4 @@ function createFilesRouter(pool) {
   return router;
 }
 
-module.exports = { createFilesRouter, storageConfigured, MAX_FILE_BYTES };
+module.exports = { createFilesRouter, storageConfigured, diskInfo, MAX_FILE_BYTES, FILE_DIR };
