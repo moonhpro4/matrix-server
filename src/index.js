@@ -11,8 +11,10 @@
  *   PUT    /kv/:key    -> stores the raw request body as the value
  *   DELETE /kv/:key    -> deletes the key
  *   GET    /search?q=  -> find accounts by partial username
- *   POST   /files/init (+ /files/:id/complete, GET/DELETE /files/:id)
- *                      -> large file storage via presigned URLs (see files.js)
+ *   GET    /subdomain/:name/members -> accounts registered under a subdomain
+ *   POST   /files/init (+ chunk/complete/download/ack, see files.js)
+ *                      -> file relay: held on this server only until the
+ *                         recipient downloads it, then deleted
  *   GET    /rryyt      -> live status page for the real running backend
  *   GET    /           -> basic info page
  */
@@ -23,7 +25,7 @@ require("dns").setDefaultResultOrder("ipv4first");
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
-const { createFilesRouter, storageConfigured, MAX_FILE_BYTES } = require("./files");
+const { createFilesRouter, storageConfigured, diskInfo, MAX_FILE_BYTES } = require("./files");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -87,8 +89,7 @@ pool.on("error", (err) => {
 // Open CORS — this is meant to be freely usable by any app/website.
 app.use(cors());
 
-// File uploads/downloads go straight to object storage (see files.js),
-// so they never pass through this server's memory.
+// File relay (see files.js): chunks are streamed to disk, never held in RAM.
 app.use("/files", createFilesRouter(pool));
 
 // The plain key-value API holds whole values in RAM, so keep its cap
@@ -97,6 +98,10 @@ app.use("/files", createFilesRouter(pool));
 app.use(express.text({ type: "*/*", limit: process.env.KV_BODY_LIMIT || "50mb" }));
 
 let dbReady = false;
+
+function isStorageFull(err) {
+  return err && (err.code === "53100" || /size limit|disk full|no space left|exceeded/i.test(err.message || ""));
+}
 
 async function initDb() {
   await pool.query(`
@@ -136,6 +141,9 @@ app.put("/kv/:key", async (req, res) => {
     res.status(200).send("OK");
   } catch (err) {
     console.error("PUT /kv error:", err);
+    // 507 = the database is full (e.g. Neon's free size limit). The app
+    // uses this to fall back to a smaller save (contacts only).
+    if (isStorageFull(err)) return res.status(507).send("Storage full: " + err.message);
     res.status(500).send("Server error: " + err.message);
   }
 });
@@ -185,6 +193,27 @@ app.get("/search", async (req, res) => {
   }
 });
 
+// ---------------- Subdomain members ----------------
+// Lists the usernames registered under one subdomain, so the app can find
+// the owner of a private subdomain from the subdomain name alone.
+
+app.get("/subdomain/:name/members", async (req, res) => {
+  const name = String(req.params.name || "").trim().toLowerCase();
+  if (!name) return res.status(400).json({ error: "subdomain required" });
+  try {
+    const prefix = `user:${name}:`;
+    const result = await pool.query(
+      `SELECT key FROM kv_store WHERE left(key, $2) = $1 LIMIT 51`,
+      [prefix, prefix.length]
+    );
+    const members = result.rows.map((row) => `${row.key.slice(prefix.length)}@${name}`);
+    res.status(200).json({ subdomain: name, members: members.slice(0, 50), more: members.length > 50 });
+  } catch (err) {
+    console.error("GET /subdomain/:name/members error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ---------------- Status / info pages ----------------
 
 app.get("/rryyt", async (req, res) => {
@@ -208,6 +237,8 @@ app.get("/rryyt", async (req, res) => {
     keyCount,
     dbError,
     fileStorageConfigured: storageConfigured(),
+    fileStorage: "relay on this server (deleted after the recipient downloads)",
+    diskFreeBytes: diskInfo().freeBytes,
     maxFileBytes: MAX_FILE_BYTES,
     uptimeSeconds: Math.floor(process.uptime()),
     poweredBy: "https://github.com/moonhpro4/matrix-server",
@@ -225,10 +256,14 @@ app.get("/", (req, res) => {
       "PUT /kv/:key",
       "DELETE /kv/:key",
       "GET /search?q=",
+      "GET /subdomain/:name/members",
       "POST /files/init",
+      "PUT /files/:id/chunk?offset=",
+      "GET /files/:id/status",
       "POST /files/:id/complete",
       "GET /files/:id",
       "GET /files/:id/download",
+      "POST /files/:id/ack",
       "DELETE /files/:id",
       "GET /rryyt",
     ],
