@@ -19,14 +19,6 @@ services:
       # "true" for Neon / Supabase / Render's external URL, "false" for Render's internal URL.
       - key: DB_SSL
         value: "true"
-      # S3-compatible bucket for files (Cloudflare R2 recommended).
-      - key: S3_ENDPOINT        # https://<ACCOUNT_ID>.r2.cloudflarestorage.com
-        sync: false
-      - key: S3_BUCKET
-        sync: false
-      - key: S3_ACCESS_KEY_ID
-        sync: false
-      - key: S3_SECRET_ACCESS_KEY
-        sync: false
-      - key: S3_REGION
-        value: auto
+      # Files wait on this server's disk until the recipient downloads them.
+      - key: MAX_FILE_BYTES
+        value: "2147483648"

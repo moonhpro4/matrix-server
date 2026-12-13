@@ -1,21 +1,3 @@
-/**
- * Matrix Server — open-source, free, unlimited key-value backend.
- *
- * Originally built to power Matrix Messenger, but it's generic on
- * purpose: any app that needs simple persistent key-value storage can
- * use this. Fork it, deploy your own, build a different messenger, a
- * cloud storage service, whatever.
- *
- * API:
- *   GET    /kv/:key    -> 200 with raw value, or 404 if not found
- *   PUT    /kv/:key    -> stores the raw request body as the value
- *   DELETE /kv/:key    -> deletes the key
- *   GET    /search?q=  -> find accounts by partial username
- *   POST   /files/init (+ /files/:id/complete, GET/DELETE /files/:id)
- *                      -> large file storage via presigned URLs (see files.js)
- *   GET    /rryyt      -> live status page for the real running backend
- *   GET    /           -> basic info page
- */
 
 // Prefer IPv4 when a hostname has both: some hosts can't reach IPv6.
 require("dns").setDefaultResultOrder("ipv4first");
@@ -23,7 +5,8 @@ require("dns").setDefaultResultOrder("ipv4first");
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
-const { createFilesRouter, storageConfigured, MAX_FILE_BYTES } = require("./files");
+const { createFilesRouter, storageConfigured, diskInfo, MAX_FILE_BYTES } = require("./files");
+const { createEmailRouter, emailConfigured } = require("./email");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -31,12 +14,6 @@ const PORT = process.env.PORT || 3000;
 // Behind Render's proxy: needed so req.ip is the real client IP.
 app.set("trust proxy", 1);
 
-// Database SSL is controlled explicitly (never by the PGSSLMODE env var):
-//   DB_SSL=true   -> use SSL (Neon, Supabase, Render's *external* DB URL)
-//   anything else -> no SSL (Render/Railway *internal* DB URLs, local dev)
-// Clean up the connection string: dashboards often add stray spaces,
-// newlines or quotes when pasting, and node-postgres can choke on the
-// libpq-only "channel_binding" parameter that Neon adds to its URLs.
 function cleanDatabaseUrl(raw) {
   let s = String(raw || "").trim().replace(/^['"]|['"]$/g, "").trim();
   if (!s) return s;
@@ -84,19 +61,20 @@ pool.on("error", (err) => {
   console.error("Idle Postgres client error (ignored, pool will reconnect):", err.message);
 });
 
-// Open CORS — this is meant to be freely usable by any app/website.
+// Open CORS - this is meant to be freely usable by any app/website.
 app.use(cors());
 
-// File uploads/downloads go straight to object storage (see files.js),
-// so they never pass through this server's memory.
+// File relay (see files.js): chunks are streamed to disk, never held in RAM.
 app.use("/files", createFilesRouter(pool));
+app.use("/auth", createEmailRouter(pool));
 
-// The plain key-value API holds whole values in RAM, so keep its cap
-// modest (a 512 MB free host cannot buffer a 1 GB body). Raise it only
-// if you run on a bigger instance.
 app.use(express.text({ type: "*/*", limit: process.env.KV_BODY_LIMIT || "50mb" }));
 
 let dbReady = false;
+
+function isStorageFull(err) {
+  return err && (err.code === "53100" || /size limit|disk full|no space left|exceeded/i.test(err.message || ""));
+}
 
 async function initDb() {
   await pool.query(`
@@ -107,10 +85,8 @@ async function initDb() {
     );
   `);
   dbReady = true;
-  console.log("Database ready — kv_store table exists.");
+  console.log("Database ready - kv_store table exists.");
 }
-
-// ---------------- KV API ----------------
 
 app.get("/kv/:key", async (req, res) => {
   try {
@@ -136,6 +112,9 @@ app.put("/kv/:key", async (req, res) => {
     res.status(200).send("OK");
   } catch (err) {
     console.error("PUT /kv error:", err);
+    // 507 = the database is full (e.g. Neon's free size limit). The app
+    // uses this to fall back to a smaller save (contacts only).
+    if (isStorageFull(err)) return res.status(507).send("Storage full: " + err.message);
     res.status(500).send("Server error: " + err.message);
   }
 });
@@ -149,12 +128,6 @@ app.delete("/kv/:key", async (req, res) => {
     res.status(500).send("Server error: " + err.message);
   }
 });
-
-// ---------------- Search ----------------
-// Finds account keys (user:<subdomain>:<username>) where the username
-// portion partially matches the query, across ALL subdomains. Used so
-// searching "matrix" finds every account with "matrix" in the username,
-// not just an exact "name@subdomain" match.
 
 app.get("/search", async (req, res) => {
   const q = (req.query.q || "").toString().trim().toLowerCase();
@@ -185,7 +158,25 @@ app.get("/search", async (req, res) => {
   }
 });
 
-// ---------------- Status / info pages ----------------
+// Lists the usernames registered under one subdomain, so the app can find
+// the owner of a private subdomain from the subdomain name alone.
+
+app.get("/subdomain/:name/members", async (req, res) => {
+  const name = String(req.params.name || "").trim().toLowerCase();
+  if (!name) return res.status(400).json({ error: "subdomain required" });
+  try {
+    const prefix = `user:${name}:`;
+    const result = await pool.query(
+      `SELECT key FROM kv_store WHERE left(key, $2) = $1 LIMIT 51`,
+      [prefix, prefix.length]
+    );
+    const members = result.rows.map((row) => `${row.key.slice(prefix.length)}@${name}`);
+    res.status(200).json({ subdomain: name, members: members.slice(0, 50), more: members.length > 50 });
+  } catch (err) {
+    console.error("GET /subdomain/:name/members error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.get("/rryyt", async (req, res) => {
   let keyCount = null;
@@ -208,6 +199,9 @@ app.get("/rryyt", async (req, res) => {
     keyCount,
     dbError,
     fileStorageConfigured: storageConfigured(),
+    fileStorage: "relay on this server (deleted after the recipient downloads)",
+    diskFreeBytes: diskInfo().freeBytes,
+    emailConfigured: emailConfigured(),
     maxFileBytes: MAX_FILE_BYTES,
     uptimeSeconds: Math.floor(process.uptime()),
     poweredBy: "https://github.com/moonhpro4/matrix-server",
@@ -225,10 +219,15 @@ app.get("/", (req, res) => {
       "PUT /kv/:key",
       "DELETE /kv/:key",
       "GET /search?q=",
+      "GET /subdomain/:name/members",
+      "POST /auth/magic-link",
       "POST /files/init",
+      "PUT /files/:id/chunk?offset=",
+      "GET /files/:id/status",
       "POST /files/:id/complete",
       "GET /files/:id",
       "GET /files/:id/download",
+      "POST /files/:id/ack",
       "DELETE /files/:id",
       "GET /rryyt",
     ],
