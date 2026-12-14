@@ -88,6 +88,41 @@ const meetRouter = createMeetRouter(pool);
 app.use("/meet", meetRouter);
 app.use("/shared", createSharedRouter(pool));
 
+// Connection servers for calls and meetings. With CF_TURN_KEY_ID and CF_TURN_KEY_SECRET set,
+// this includes Cloudflare's TURN relay (for networks where devices can't connect directly),
+// with short-lived passwords so the key itself never leaves the server.
+const STUN = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+let turnCache = { at: 0, servers: null };
+const turnHits = new Map();
+app.get("/turn", async (req, res) => {
+  const id = process.env.CF_TURN_KEY_ID, secret = process.env.CF_TURN_KEY_SECRET;
+  if (!id || !secret) return res.json({ iceServers: STUN, relay: false });
+  const ip = req.ip || "?";
+  const recent = (turnHits.get(ip) || []).filter((t) => Date.now() - t < 3600e3);
+  turnHits.set(ip, recent);
+  if (recent.length >= 120) return res.json({ iceServers: STUN, relay: false });
+  recent.push(Date.now());
+  try {
+    if (!turnCache.servers || Date.now() - turnCache.at > 6 * 3600e3) {
+      const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${id}/credentials/generate-ice-servers`, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + secret, "Content-Type": "application/json" },
+        body: JSON.stringify({ ttl: 86400 }),
+      });
+      if (!r.ok) throw new Error("Cloudflare TURN said " + r.status);
+      const d = await r.json();
+      const list = Array.isArray(d.iceServers) ? d.iceServers : d.iceServers ? [d.iceServers] : [];
+      // Browsers block port 53, so leave those addresses out.
+      const servers = list.map((s) => ({ ...s, urls: [].concat(s.urls).filter((u) => !/:53(\?|$)/.test(u)) })).filter((s) => s.urls.length);
+      turnCache = { at: Date.now(), servers };
+    }
+    res.json({ iceServers: [...STUN, ...turnCache.servers], relay: true });
+  } catch (err) {
+    console.error("TURN credentials failed:", err.message);
+    res.json({ iceServers: STUN, relay: false });
+  }
+});
+
 // QR code image for a link (Matrix Shared invites, meeting links).
 const QRCode = require("qrcode");
 app.get("/qr.png", async (req, res) => {
