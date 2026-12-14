@@ -10,6 +10,7 @@ const s3 = require("./s3store");
 const kvdb = require("./kvdb");
 const { createAdminRouter, adminOnly } = require("./admin");
 const { createAccountRouter } = require("./accounts");
+const { createMeetRouter } = require("./meet");
 // Checked once at start (not on every ping: the bucket's free plan counts requests).
 let bucketStatus = "checking";
 if (s3.enabled()) {
@@ -82,6 +83,8 @@ app.use("/files", filesRouter);
 app.use("/account", createAccountRouter(pool, filesRouter.removeFile));
 app.use("/auth", createEmailRouter(pool));
 app.use("/admin", createAdminRouter(pool, filesRouter.removeFile));
+const meetRouter = createMeetRouter(pool);
+app.use("/meet", meetRouter);
 
 app.use(express.text({ type: "*/*", limit: process.env.KV_BODY_LIMIT || "50mb" }));
 
@@ -255,7 +258,7 @@ app.get("/", (req, res) => {
   });
 });
 
-app.listen(PORT, async () => {
+const httpServer = app.listen(PORT, async () => {
   console.log(`matrix-server listening on port ${PORT}`);
   // Retry: on free hosts the database can take a moment to wake up.
   for (let attempt = 1; !dbReady; attempt++) {
@@ -267,3 +270,6 @@ app.listen(PORT, async () => {
     }
   }
 });
+
+// Live meeting connections (WebSocket) share the same port.
+meetRouter.attach(httpServer);
