@@ -76,7 +76,11 @@ function initRateLimit(req, res, next) {
 function createFilesRouter(pool) {
   const router = express.Router();
   const json = express.json({ limit: "10kb" });
-  const uploading = new Set(); // one chunk upload at a time per file
+  const uploading = new Set(); // one chunk upload at a time per file (old clients)
+  // Newer clients send several parts at once: which parts each file has, and which are arriving.
+  const partsDone = new Map();   // id -> Set of part numbers
+  const partsActive = new Map(); // id -> Set of part numbers
+  const totalParts = (size) => Math.ceil(size / CHUNK_BYTES);
 
   async function getMeta(id) {
     const r = await pool.query("SELECT value FROM kv_store WHERE key = $1", [metaKey(id)]);
@@ -90,6 +94,8 @@ function createFilesRouter(pool) {
     );
   }
   async function removeFile(id) {
+    partsDone.delete(id);
+    partsActive.delete(id);
     await fs.promises.rm(filePath(id), { force: true });
     await pool.query("DELETE FROM kv_store WHERE key = $1", [metaKey(id)]);
   }
@@ -149,7 +155,7 @@ function createFilesRouter(pool) {
         createdAt: Date.now(),
         complete: false,
       });
-      res.status(200).json({ fileId: id, chunkSize: CHUNK_BYTES, maxBytes: MAX_FILE_BYTES });
+      res.status(200).json({ fileId: id, chunkSize: CHUNK_BYTES, maxBytes: MAX_FILE_BYTES, parallel: true });
     } catch (err) {
       console.error("POST /files/init error:", err);
       res.status(500).json({ error: err.message });
@@ -162,7 +168,9 @@ function createFilesRouter(pool) {
       const meta = await getMeta(req.params.id);
       const onDisk = sizeOnDisk(req.params.id);
       if (!meta || onDisk < 0) return res.status(410).json({ error: "gone" });
-      res.status(200).json({ received: onDisk, size: meta.size, complete: !!meta.complete });
+      const parts = partsDone.get(req.params.id);
+      res.status(200).json({ received: onDisk, size: meta.size, complete: !!meta.complete,
+        parts: parts ? [...parts] : undefined });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -227,6 +235,51 @@ function createFilesRouter(pool) {
     }
   });
 
+  // One part of a file, written at its place in the file. Parts can arrive in any order.
+  router.put("/:id/part", async (req, res) => {
+    if (!checkId(req, res)) return;
+    const id = req.params.id;
+    const index = Number(req.query.index);
+    let active = null;
+    try {
+      const meta = await getMeta(id);
+      if (!meta || sizeOnDisk(id) < 0) { req.resume(); return res.status(410).json({ error: "gone" }); }
+      if (meta.complete) { req.resume(); return res.status(409).json({ error: "already complete" }); }
+      const total = totalParts(meta.size);
+      if (!Number.isInteger(index) || index < 0 || index >= total) {
+        req.resume();
+        return res.status(400).json({ error: "bad part number" });
+      }
+      const done = partsDone.get(id) || new Set();
+      partsDone.set(id, done);
+      if (done.has(index)) { req.resume(); return res.status(200).json({ parts: done.size, total }); }
+      active = partsActive.get(id) || new Set();
+      partsActive.set(id, active);
+      if (active.has(index)) { req.resume(); active = null; return res.status(409).json({ error: "part already uploading" }); }
+      active.add(index);
+
+      const start = index * CHUNK_BYTES;
+      const expected = Math.min(CHUNK_BYTES, meta.size - start);
+      let got = 0;
+      const limiter = new Transform({
+        transform(buf, _enc, cb) {
+          got += buf.length;
+          if (got > expected) return cb(Object.assign(new Error("part too large"), { status: 413 }));
+          cb(null, buf);
+        },
+      });
+      await pipeline(req, limiter, fs.createWriteStream(filePath(id), { flags: "r+", start }));
+      if (got !== expected) throw Object.assign(new Error("part was cut short"), { status: 400 });
+      done.add(index);
+      active.delete(index);
+      res.status(200).json({ parts: done.size, total });
+    } catch (err) {
+      if (active) active.delete(index);
+      if (err.status === 413) req.resume();
+      if (!res.headersSent) res.status(err.status || 500).json({ error: err.message });
+    }
+  });
+
   router.post("/:id/complete", async (req, res) => {
     if (!checkId(req, res)) return;
     try {
@@ -234,9 +287,13 @@ function createFilesRouter(pool) {
       const meta = await getMeta(id);
       const onDisk = sizeOnDisk(id);
       if (!meta || onDisk < 0) return res.status(410).json({ error: "gone" });
-      if (onDisk !== meta.size) {
-        return res.status(409).json({ error: "upload is not finished", received: onDisk, size: meta.size });
+      const parts = partsDone.get(id);
+      if (onDisk !== meta.size || (parts && parts.size !== totalParts(meta.size))) {
+        return res.status(409).json({ error: "upload is not finished", received: onDisk, size: meta.size,
+          parts: parts ? [...parts] : undefined });
       }
+      partsDone.delete(id);
+      partsActive.delete(id);
       meta.complete = true;
       await setMeta(id, meta);
       res.status(200).json({ fileId: id, filename: meta.filename, mimetype: meta.mimetype, size: meta.size });
