@@ -12,6 +12,7 @@ const { createAdminRouter, adminOnly } = require("./admin");
 const { createAccountRouter } = require("./accounts");
 const { createMeetRouter } = require("./meet");
 const { createSharedRouter } = require("./shared");
+const { createPush } = require("./push");
 // Checked once at start (not on every ping: the bucket's free plan counts requests).
 let bucketStatus = "checking";
 if (s3.enabled()) {
@@ -87,6 +88,9 @@ app.use("/admin", createAdminRouter(pool, filesRouter.removeFile));
 const meetRouter = createMeetRouter(pool);
 app.use("/meet", meetRouter);
 app.use("/shared", createSharedRouter(pool));
+const push = createPush(pool);
+app.use("/push", push.router);
+console.log("Push notifications:", push.enabled() ? "on" : "off (no FIREBASE_SERVICE_ACCOUNT)");
 
 // Connection servers for calls and meetings. With CF_TURN_KEY_ID and CF_TURN_KEY_SECRET set,
 // this includes Cloudflare's TURN relay (for networks where devices can't connect directly),
@@ -185,6 +189,7 @@ app.put("/kv/:key", async (req, res) => {
     if (adminOnly(req.params.key)) return res.status(403).send("Only the admin can change this.");
     const value = typeof req.body === "string" ? req.body : String(req.body);
     await kvdb.put(pool, req.params.key, value);
+    push.onSaved(req.params.key, value);
     res.status(200).send("OK");
   } catch (err) {
     console.error("PUT /kv error:", err);
