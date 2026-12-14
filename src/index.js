@@ -11,6 +11,7 @@ const kvdb = require("./kvdb");
 const { createAdminRouter, adminOnly } = require("./admin");
 const { createAccountRouter } = require("./accounts");
 const { createMeetRouter } = require("./meet");
+const { createSharedRouter } = require("./shared");
 // Checked once at start (not on every ping: the bucket's free plan counts requests).
 let bucketStatus = "checking";
 if (s3.enabled()) {
@@ -85,6 +86,20 @@ app.use("/auth", createEmailRouter(pool));
 app.use("/admin", createAdminRouter(pool, filesRouter.removeFile));
 const meetRouter = createMeetRouter(pool);
 app.use("/meet", meetRouter);
+app.use("/shared", createSharedRouter(pool));
+
+// QR code image for a link (Matrix Shared invites, meeting links).
+const QRCode = require("qrcode");
+app.get("/qr.png", async (req, res) => {
+  const text = String(req.query.text || "");
+  if (!text || text.length > 600) return res.status(400).send("Bad text");
+  try {
+    const png = await QRCode.toBuffer(text, { width: 512, margin: 2, errorCorrectionLevel: "M" });
+    res.set("Content-Type", "image/png").set("Cache-Control", "public, max-age=86400").send(png);
+  } catch (err) {
+    res.status(500).send(err.message);
+  }
+});
 
 app.use(express.text({ type: "*/*", limit: process.env.KV_BODY_LIMIT || "50mb" }));
 
@@ -112,6 +127,7 @@ async function initDb() {
 
 app.get("/kv/:key", async (req, res) => {
   try {
+    if (/^(server|shared):/.test(String(req.params.key))) return res.status(403).send("Private.");
     const value = await kvdb.get(pool, req.params.key);
     if (value === null) {
       return res.status(404).send("Not found");

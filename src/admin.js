@@ -10,7 +10,7 @@ const TOKEN_DAYS = 7;
 const OFFICIAL = "matrix@matrix.open.app";
 
 // Keys only the admin may write (the open /kv API refuses them).
-const adminOnly = (key) => String(key).startsWith("banned:");
+const adminOnly = (key) => /^(banned|server|shared):/.test(String(key));
 
 const sha = (s) => crypto.createHash("sha256").update(String(s)).digest();
 const tokenKey = () => sha("matrix-admin-token:" + ADMIN_PASSWORD);
