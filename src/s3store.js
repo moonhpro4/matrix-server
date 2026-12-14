@@ -1,56 +1,72 @@
-// Long-term file storage in any S3-compatible bucket (Backblaze B2, R2, ...).
-// Turned on by setting S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY.
+// Long-term file storage in S3-compatible buckets (Backblaze B2, R2, ...).
+// Bucket 1 uses S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (and S3_LIMIT_GB).
+// More buckets use the same names with S3_2_, S3_3_ ... in front.
 const fs = require("fs");
 const { S3Client, GetObjectCommand, DeleteObjectCommand, HeadBucketCommand } = require("@aws-sdk/client-s3");
 const { Upload } = require("@aws-sdk/lib-storage");
 
-const BUCKET = process.env.S3_BUCKET || "";
 const PREFIX = (process.env.S3_PREFIX || "files/").replace(/^\/+/, "");
-
-let client = null;
-if (process.env.S3_ENDPOINT && BUCKET && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY) {
-  const endpoint = /^https?:\/\//.test(process.env.S3_ENDPOINT) ? process.env.S3_ENDPOINT : "https://" + process.env.S3_ENDPOINT;
-  client = new S3Client({
-    endpoint,
-    region: process.env.S3_REGION || "us-east-1",
-    forcePathStyle: process.env.S3_PATH_STYLE !== "false",
-    credentials: {
-      accessKeyId: process.env.S3_ACCESS_KEY_ID,
-      secretAccessKey: process.env.S3_SECRET_ACCESS_KEY,
-    },
-  });
-}
-
 const objectKey = (id) => PREFIX + id;
 
+function readStore(name, envPrefix) {
+  const env = (k) => process.env[envPrefix + k];
+  if (!env("ENDPOINT") || !env("BUCKET") || !env("ACCESS_KEY_ID") || !env("SECRET_ACCESS_KEY")) return null;
+  const endpoint = /^https?:\/\//.test(env("ENDPOINT")) ? env("ENDPOINT") : "https://" + env("ENDPOINT");
+  return {
+    name,
+    bucket: env("BUCKET"),
+    limitBytes: Number(env("LIMIT_GB") || 10) * 1024 * 1024 * 1024,
+    client: new S3Client({
+      endpoint,
+      region: env("REGION") || "us-east-1",
+      forcePathStyle: env("PATH_STYLE") !== "false",
+      credentials: { accessKeyId: env("ACCESS_KEY_ID"), secretAccessKey: env("SECRET_ACCESS_KEY") },
+    }),
+  };
+}
+
+const stores = [];
+for (let i = 1; i <= 9; i++) {
+  const s = readStore(String(i), i === 1 ? "S3_" : `S3_${i}_`);
+  if (s) stores.push(s);
+}
+const byName = (name) => stores.find((s) => s.name === String(name || "1")) || null;
+
 function enabled() {
-  return client !== null;
+  return stores.length > 0;
 }
 
 async function check() {
-  if (!client) return { ok: false, error: "not configured" };
-  try {
-    await client.send(new HeadBucketCommand({ Bucket: BUCKET }));
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err.name || err.message };
+  const out = [];
+  for (const s of stores) {
+    try {
+      await s.client.send(new HeadBucketCommand({ Bucket: s.bucket }));
+      out.push(`bucket ${s.name}: connected`);
+    } catch (err) {
+      out.push(`bucket ${s.name}: error ${err.name || err.message}`);
+    }
   }
+  return out.join(", ");
 }
 
-// Streams a file from disk into the bucket (in parts, so big files never sit in memory).
-async function put(id, path, mimetype) {
+// Streams a file from disk into one bucket (in parts, so big files never sit in memory).
+async function put(storeName, id, path, mimetype) {
+  const s = byName(storeName);
+  if (!s) throw new Error("no such bucket " + storeName);
   const upload = new Upload({
-    client,
-    params: { Bucket: BUCKET, Key: objectKey(id), Body: fs.createReadStream(path), ContentType: mimetype },
+    client: s.client,
+    params: { Bucket: s.bucket, Key: objectKey(id), Body: fs.createReadStream(path), ContentType: mimetype },
     queueSize: 4,
     partSize: 16 * 1024 * 1024,
   });
   await upload.done();
 }
 
-// Returns { body (Node stream), status, headers } for a download, passing a Range through.
-async function get(id, range) {
-  const out = await client.send(new GetObjectCommand({ Bucket: BUCKET, Key: objectKey(id), Range: range || undefined }));
+// Returns { body (Node stream), status, length, contentRange }, passing a Range through.
+async function get(storeName, id, range) {
+  const s = byName(storeName);
+  if (!s) throw Object.assign(new Error("bucket not configured"), { name: "NoSuchKey" });
+  const out = await s.client.send(new GetObjectCommand({ Bucket: s.bucket, Key: objectKey(id), Range: range || undefined }));
   return {
     body: out.Body,
     status: range && out.ContentRange ? 206 : 200,
@@ -59,8 +75,10 @@ async function get(id, range) {
   };
 }
 
-async function remove(id) {
-  await client.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: objectKey(id) }));
+async function remove(storeName, id) {
+  const s = byName(storeName);
+  if (!s) return;
+  await s.client.send(new DeleteObjectCommand({ Bucket: s.bucket, Key: objectKey(id) }));
 }
 
-module.exports = { enabled, check, put, get, remove };
+module.exports = { enabled, check, put, get, remove, stores };

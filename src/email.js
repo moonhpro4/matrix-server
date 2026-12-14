@@ -1,5 +1,6 @@
 
 const crypto = require("crypto");
+const kvdb = require("./kvdb");
 const express = require("express");
 const nodemailer = require("nodemailer");
 
@@ -58,20 +59,15 @@ function createEmailRouter(pool) {
       return res.status(429).json({ error: "Too many requests. Try again in an hour." });
     }
     try {
-      const r = await pool.query("SELECT value FROM kv_store WHERE key = $1", ["emaillookup:" + email]);
-      if (r.rows.length) {
-        const identity = r.rows[0].value;
+      const identity = await kvdb.get(pool, "emaillookup:" + email);
+      if (identity) {
         const token = crypto.randomBytes(32).toString("base64url");
         const record = {
           username: identity,
           expiresAt: Math.floor(Date.now() / 1000) + EXPIRY_MINUTES * 60,
           used: false,
         };
-        await pool.query(
-          `INSERT INTO kv_store (key, value, updated_at) VALUES ($1, $2, now())
-           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-          ["magiclink:" + token, JSON.stringify(record)]
-        );
+        await kvdb.put(pool, "magiclink:" + token, JSON.stringify(record));
         const link = LINK_PREFIX + encodeURIComponent(token);
         await mailer().sendMail({
           from: `"${FROM_NAME}" <${GMAIL_USER}>`,
