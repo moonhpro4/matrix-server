@@ -459,6 +459,7 @@ function createFilesRouter(pool) {
     }
   });
 
+  router.removeFile = removeFile;
   return router;
 }
 
