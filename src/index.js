@@ -6,6 +6,15 @@ const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
 const { createFilesRouter, storageConfigured, diskInfo, MAX_FILE_BYTES } = require("./files");
+const s3 = require("./s3store");
+// Checked once at start (not on every ping: the bucket's free plan counts requests).
+let bucketStatus = "checking";
+if (s3.enabled()) {
+  s3.check().then((r) => {
+    bucketStatus = r.ok ? "connected" : "error: " + r.error;
+    console.log("File bucket:", bucketStatus);
+  });
+}
 const { createEmailRouter, emailConfigured } = require("./email");
 
 const app = express();
@@ -199,7 +208,10 @@ app.get("/rryyt", async (req, res) => {
     keyCount,
     dbError,
     fileStorageConfigured: storageConfigured(),
-    fileStorage: "relay on this server (deleted after the recipient downloads)",
+    fileStorage: s3.enabled()
+      ? "bucket (kept 30 days) with this server as a fast cache"
+      : "relay on this server (deleted after the recipient downloads)",
+    bucket: s3.enabled() ? bucketStatus : "not configured",
     diskFreeBytes: diskInfo().freeBytes,
     emailConfigured: emailConfigured(),
     maxFileBytes: MAX_FILE_BYTES,
