@@ -88,4 +88,10 @@ function createEmailRouter(pool) {
   return router;
 }
 
-module.exports = { createEmailRouter, emailConfigured };
+// Plain email from the server (Matrix Shared uses this).
+async function sendEmail(to, subject, text) {
+  if (!emailConfigured()) throw new Error("Email isn't set up on this server.");
+  await mailer().sendMail({ from: `"${FROM_NAME}" <${GMAIL_USER}>`, to, subject, text });
+}
+
+module.exports = { createEmailRouter, emailConfigured, sendEmail };
