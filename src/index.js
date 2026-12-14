@@ -7,12 +7,14 @@ const cors = require("cors");
 const { Pool } = require("pg");
 const { createFilesRouter, storageConfigured, diskInfo, MAX_FILE_BYTES } = require("./files");
 const s3 = require("./s3store");
+const kvdb = require("./kvdb");
+const { createAdminRouter, adminOnly } = require("./admin");
 // Checked once at start (not on every ping: the bucket's free plan counts requests).
 let bucketStatus = "checking";
 if (s3.enabled()) {
   s3.check().then((r) => {
-    bucketStatus = r.ok ? "connected" : "error: " + r.error;
-    console.log("File bucket:", bucketStatus);
+    bucketStatus = r;
+    console.log("File buckets:", bucketStatus);
   });
 }
 const { createEmailRouter, emailConfigured } = require("./email");
@@ -76,6 +78,7 @@ app.use(cors());
 // File relay (see files.js): chunks are streamed to disk, never held in RAM.
 app.use("/files", createFilesRouter(pool));
 app.use("/auth", createEmailRouter(pool));
+app.use("/admin", createAdminRouter(pool));
 
 app.use(express.text({ type: "*/*", limit: process.env.KV_BODY_LIMIT || "50mb" }));
 
@@ -93,17 +96,21 @@ async function initDb() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
   `);
+  await kvdb.migrate(pool);
   dbReady = true;
   console.log("Database ready - kv_store table exists.");
+  kvdb.compressOld(pool)
+    .then((n) => n && console.log(`Compressed ${n} older values.`))
+    .catch((err) => console.error("compressing older values failed:", err.message));
 }
 
 app.get("/kv/:key", async (req, res) => {
   try {
-    const result = await pool.query("SELECT value FROM kv_store WHERE key = $1", [req.params.key]);
-    if (result.rows.length === 0) {
+    const value = await kvdb.get(pool, req.params.key);
+    if (value === null) {
       return res.status(404).send("Not found");
     }
-    res.status(200).send(result.rows[0].value);
+    res.status(200).send(value);
   } catch (err) {
     console.error("GET /kv error:", err);
     res.status(500).send("Server error: " + err.message);
@@ -112,12 +119,9 @@ app.get("/kv/:key", async (req, res) => {
 
 app.put("/kv/:key", async (req, res) => {
   try {
+    if (adminOnly(req.params.key)) return res.status(403).send("Only the admin can change this.");
     const value = typeof req.body === "string" ? req.body : String(req.body);
-    await pool.query(
-      `INSERT INTO kv_store (key, value, updated_at) VALUES ($1, $2, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-      [req.params.key, value]
-    );
+    await kvdb.put(pool, req.params.key, value);
     res.status(200).send("OK");
   } catch (err) {
     console.error("PUT /kv error:", err);
@@ -130,6 +134,7 @@ app.put("/kv/:key", async (req, res) => {
 
 app.delete("/kv/:key", async (req, res) => {
   try {
+    if (adminOnly(req.params.key)) return res.status(403).send("Only the admin can change this.");
     await pool.query("DELETE FROM kv_store WHERE key = $1", [req.params.key]);
     res.status(200).send("OK");
   } catch (err) {

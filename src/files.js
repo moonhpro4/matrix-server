@@ -7,13 +7,13 @@ const express = require("express");
 const { Transform } = require("stream");
 const { pipeline } = require("stream/promises");
 const s3 = require("./s3store");
+const kvdb = require("./kvdb");
 
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES || 2 * 1024 * 1024 * 1024); // 2 GB
 const CHUNK_BYTES = Number(process.env.FILE_CHUNK_BYTES || 8 * 1024 * 1024); // 8 MB
 // With a bucket, files are kept 30 days (so other devices can still get them); without, 7.
 const FILE_TTL_MS = Number(process.env.FILE_TTL_HOURS || (s3.enabled() ? 24 * 30 : 24 * 7)) * 3600 * 1000;
-// Space we may use in the bucket. Past 90% the oldest delivered files are removed first.
-const S3_LIMIT_BYTES = Number(process.env.S3_LIMIT_GB || 10) * 1024 * 1024 * 1024;
+// Each bucket has a size limit (S3_LIMIT_GB, S3_2_LIMIT_GB ...). Past 90% the oldest delivered files go first.
 const INIT_LIMIT_PER_HOUR = Number(process.env.FILE_INIT_LIMIT_PER_HOUR || 60);
 const FILE_DIR = process.env.FILE_DIR || path.join(os.tmpdir(), "matrix-files");
 // Keep this much disk free so the server itself never runs out of space.
@@ -87,22 +87,23 @@ function createFilesRouter(pool) {
   const totalParts = (size) => Math.ceil(size / CHUNK_BYTES);
 
   async function getMeta(id) {
-    const r = await pool.query("SELECT value FROM kv_store WHERE key = $1", [metaKey(id)]);
-    return r.rows.length ? JSON.parse(r.rows[0].value) : null;
+    const v = await kvdb.get(pool, metaKey(id));
+    return v ? JSON.parse(v) : null;
   }
   async function setMeta(id, meta) {
-    await pool.query(
-      `INSERT INTO kv_store (key, value, updated_at) VALUES ($1, $2, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-      [metaKey(id), JSON.stringify(meta)]
-    );
+    await kvdb.put(pool, metaKey(id), JSON.stringify(meta));
   }
   async function removeFile(id) {
     partsDone.delete(id);
     partsActive.delete(id);
     await fs.promises.rm(filePath(id), { force: true });
     if (s3.enabled()) {
-      try { await s3.remove(id); } catch (err) { console.error("bucket delete failed:", id, err.name || err.message); }
+      const meta = await getMeta(id).catch(() => null);
+      if (meta && meta.stored) {
+        const where = meta.bucket || "1";
+        try { await s3.remove(where, id); } catch (err) { console.error("bucket delete failed:", id, err.name || err.message); }
+        bucketUsed.set(where, Math.max(0, (bucketUsed.get(where) || 0) - meta.size));
+      }
     }
     await pool.query("DELETE FROM kv_store WHERE key = $1", [metaKey(id)]);
   }
@@ -110,7 +111,14 @@ function createFilesRouter(pool) {
   const hasLocalCopy = (id, meta) => sizeOnDisk(id) === meta.size;
   const available = (id, meta) => !!meta && meta.complete && (hasLocalCopy(id, meta) || !!meta.stored);
 
-  // Copy a finished upload into the bucket. The local copy stays until it's delivered.
+  // Bytes in each bucket (worked out by the sweep, kept up to date in between).
+  const bucketUsed = new Map();
+  // Buckets with the most free room first.
+  const bucketsByRoom = () => s3.stores
+    .map((b) => ({ name: b.name, room: b.limitBytes - (bucketUsed.get(b.name) || 0) }))
+    .sort((a, b) => b.room - a.room);
+
+  // Copy a finished upload into a bucket. The local copy stays until it's delivered.
   const storing = new Set();
   async function storeInBucket(id) {
     if (!s3.enabled() || storing.has(id)) return;
@@ -118,10 +126,22 @@ function createFilesRouter(pool) {
     try {
       let meta = await getMeta(id);
       if (!meta || meta.stored || !hasLocalCopy(id, meta)) return;
-      await s3.put(id, filePath(id), meta.mimetype);
+      let where = null;
+      for (const b of bucketsByRoom()) {
+        try {
+          await s3.put(b.name, id, filePath(id), meta.mimetype);
+          where = b.name;
+          break;
+        } catch (err) {
+          console.error(`bucket ${b.name} upload failed, trying the next:`, id, err.name || err.message);
+        }
+      }
+      if (!where) return; // the sweep tries again later
+      bucketUsed.set(where, (bucketUsed.get(where) || 0) + meta.size);
       meta = await getMeta(id);
-      if (!meta) { await s3.remove(id).catch(() => {}); return; } // deleted meanwhile
+      if (!meta) { await s3.remove(where, id).catch(() => {}); return; } // deleted meanwhile
       meta.stored = true;
+      meta.bucket = where;
       await setMeta(id, meta);
       if (meta.deliveredAt) await fs.promises.rm(filePath(id), { force: true });
     } catch (err) {
@@ -134,13 +154,13 @@ function createFilesRouter(pool) {
   // Old files go, unfinished uploads go, and the bucket is kept under its limit.
   async function sweep() {
     try {
-      const r = await pool.query("SELECT key, value FROM kv_store WHERE key LIKE 'filemeta:%'");
+      const r = await pool.query("SELECT key, value, zdata FROM kv_store WHERE key LIKE 'filemeta:%'");
       const known = new Set();
       const inBucket = [];
       for (const row of r.rows) {
         const id = row.key.slice("filemeta:".length);
         let meta = null;
-        try { meta = JSON.parse(row.value); } catch {}
+        try { meta = JSON.parse(await kvdb.decode(row)); } catch {}
         if (!meta || Date.now() - (meta.createdAt || 0) > FILE_TTL_MS) {
           await removeFile(id);
           continue;
@@ -151,17 +171,20 @@ function createFilesRouter(pool) {
         else if (meta.stored && meta.deliveredAt) await fs.promises.rm(filePath(id), { force: true });
         if (meta.stored) inBucket.push({ id, meta });
       }
-      if (s3.enabled()) {
-        let used = inBucket.reduce((n, f) => n + f.meta.size, 0);
-        if (used > S3_LIMIT_BYTES * 0.9) {
+      for (const b of s3.stores) {
+        const mine = inBucket.filter((f) => (f.meta.bucket || "1") === b.name);
+        let used = mine.reduce((n, f) => n + f.meta.size, 0);
+        bucketUsed.set(b.name, used);
+        if (used > b.limitBytes * 0.9) {
           // Running out of room: drop the oldest files that were already delivered.
-          const delivered = inBucket.filter((f) => f.meta.deliveredAt).sort((a, b) => a.meta.deliveredAt - b.meta.deliveredAt);
+          const delivered = mine.filter((f) => f.meta.deliveredAt).sort((x, y) => x.meta.deliveredAt - y.meta.deliveredAt);
           for (const f of delivered) {
-            if (used <= S3_LIMIT_BYTES * 0.8) break;
+            if (used <= b.limitBytes * 0.8) break;
             await removeFile(f.id);
             known.delete(f.id);
             used -= f.meta.size;
           }
+          bucketUsed.set(b.name, used);
         }
       }
       for (const name of await fs.promises.readdir(FILE_DIR)) {
@@ -385,7 +408,7 @@ function createFilesRouter(pool) {
       }
       let obj;
       try {
-        obj = await s3.get(id, req.headers.range);
+        obj = await s3.get(meta.bucket || "1", id, req.headers.range);
       } catch (err) {
         if (err.name === "NoSuchKey" || err.$metadata?.httpStatusCode === 404) {
           return res.status(410).send("This file is no longer on the server. Ask the sender to resend it.");
