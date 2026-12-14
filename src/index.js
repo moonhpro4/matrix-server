@@ -95,6 +95,12 @@ const STUN = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:
 let turnCache = { at: 0, servers: null };
 const turnHits = new Map();
 app.get("/turn", async (req, res) => {
+  // A TURN service with fixed details (e.g. ExpressTurn): TURN_URLS, TURN_USERNAME, TURN_PASSWORD.
+  if (process.env.TURN_URLS && process.env.TURN_USERNAME) {
+    const urls = process.env.TURN_URLS.split(",").map((u) => u.trim()).filter(Boolean)
+      .flatMap((u) => (/^turns?:/.test(u) ? [u] : [`turn:${u}?transport=udp`, `turn:${u}?transport=tcp`]));
+    return res.json({ iceServers: [...STUN, { urls, username: process.env.TURN_USERNAME, credential: process.env.TURN_PASSWORD || "" }], relay: true });
+  }
   const id = process.env.CF_TURN_KEY_ID, secret = process.env.CF_TURN_KEY_SECRET;
   if (!id || !secret) return res.json({ iceServers: STUN, relay: false });
   const ip = req.ip || "?";
