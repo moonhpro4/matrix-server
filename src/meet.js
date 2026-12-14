@@ -32,6 +32,7 @@ function createMeetRouter(pool) {
     try {
       const info = JSON.parse(j);
       if (Date.now() - (info.createdAt || 0) > ROOM_DAYS * 86400e3) return null;
+      if (info.ended) return { ended: true };
       return info;
     } catch { return null; }
   }
@@ -66,6 +67,7 @@ function createMeetRouter(pool) {
   router.get("/:id", async (req, res) => {
     const info = await getInfo(String(req.params.id)).catch(() => null);
     if (!info) return res.status(404).json({ error: "This meeting link isn't valid or has ended." });
+    if (info.ended) return res.status(410).json({ error: "The host ended this meeting." });
     const room = live.get(req.params.id);
     res.json({ id: req.params.id, title: info.title, people: room ? room.peers.size : 0, screenShare: info.screenShare, chat: info.chat });
   });
@@ -90,6 +92,7 @@ function createMeetRouter(pool) {
         const id = String(msg.room || "");
         const info = await getInfo(id).catch(() => null);
         if (!info) return send(ws, { type: "error", error: "This meeting link isn't valid or has ended." }), ws.close();
+        if (info.ended) return send(ws, { type: "error", error: "The host ended this meeting." }), ws.close();
         room = live.get(id) || { id, info, peers: new Map(), chat: [] };
         live.set(id, room);
         room.info = info;
@@ -146,6 +149,14 @@ function createMeetRouter(pool) {
         room.chat.push(line);
         if (room.chat.length > CHAT_KEEP) room.chat.shift();
         broadcast(room, { type: "chat", ...line });
+      } else if (msg.type === "end" && me.host) {
+        // End for everyone: everyone leaves and the link stops working.
+        room.info.ended = true;
+        await saveInfo(room.id, room.info).catch(() => {});
+        broadcast(room, { type: "ended", by: me.name });
+        for (const p of room.peers.values()) { try { p.ws.close(); } catch {} }
+        room.peers.clear();
+        live.delete(room.id);
       } else if (msg.type === "settings" && me.host) {
         if (msg.screenShare === "everyone" || msg.screenShare === "host") room.info.screenShare = msg.screenShare;
         if (typeof msg.chat === "boolean") room.info.chat = msg.chat;
