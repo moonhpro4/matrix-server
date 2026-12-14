@@ -9,6 +9,7 @@ const { createFilesRouter, storageConfigured, diskInfo, MAX_FILE_BYTES } = requi
 const s3 = require("./s3store");
 const kvdb = require("./kvdb");
 const { createAdminRouter, adminOnly } = require("./admin");
+const { createAccountRouter } = require("./accounts");
 // Checked once at start (not on every ping: the bucket's free plan counts requests).
 let bucketStatus = "checking";
 if (s3.enabled()) {
@@ -76,9 +77,11 @@ pool.on("error", (err) => {
 app.use(cors());
 
 // File relay (see files.js): chunks are streamed to disk, never held in RAM.
-app.use("/files", createFilesRouter(pool));
+const filesRouter = createFilesRouter(pool);
+app.use("/files", filesRouter);
+app.use("/account", createAccountRouter(pool, filesRouter.removeFile));
 app.use("/auth", createEmailRouter(pool));
-app.use("/admin", createAdminRouter(pool));
+app.use("/admin", createAdminRouter(pool, filesRouter.removeFile));
 
 app.use(express.text({ type: "*/*", limit: process.env.KV_BODY_LIMIT || "50mb" }));
 

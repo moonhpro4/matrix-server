@@ -3,6 +3,7 @@
 const crypto = require("crypto");
 const express = require("express");
 const kvdb = require("./kvdb");
+const { purgeAccount, parseIdentity } = require("./accounts");
 
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const TOKEN_DAYS = 7;
@@ -40,7 +41,7 @@ const idToPrefix = (id) => {
   return `${s.slice(at + 1)}:${s.slice(0, at)}`;
 };
 
-function createAdminRouter(pool) {
+function createAdminRouter(pool, removeFile) {
   const router = express.Router();
   router.use(express.json({ limit: "10kb" }));
 
@@ -148,6 +149,20 @@ function createAdminRouter(pool) {
       }
       res.json({ ok: true, banned: !!req.body.banned });
     } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Deletes an account and everything it owns, for good.
+  router.post("/delete", async (req, res) => {
+    try {
+      const who = parseIdentity(req.body && req.body.identity);
+      if (!who) return res.status(400).json({ error: "Use username@subdomain." });
+      if (who.identity === OFFICIAL) return res.status(400).json({ error: "The official account can't be deleted." });
+      if (!(await kvdb.get(pool, "user:" + who.prefix))) return res.status(404).json({ error: "No such account." });
+      res.json({ ok: true, ...(await purgeAccount(pool, who, removeFile)) });
+    } catch (err) {
+      console.error("POST /admin/delete error:", err);
       res.status(500).json({ error: err.message });
     }
   });
