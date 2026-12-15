@@ -75,11 +75,14 @@ function createPush(pool) {
       const r = await fetch(`https://fcm.googleapis.com/v1/projects/${account.project_id}/messages:send`, {
         method: "POST",
         headers: { Authorization: "Bearer " + at, "Content-Type": "application/json" },
-        body: JSON.stringify({ message: { token, data, android: { priority: "high", ttl: data.type === "message" ? "3600s" : "60s" } } }),
+        body: JSON.stringify({ message: { token, data, android: { priority: "HIGH", ttl: data.type === "message" ? "3600s" : "60s" } } }),
       }).catch(() => null);
-      if (r && (r.status === 404 || r.status === 400)) {
+      if (r && !r.ok) {
         const j = await r.json().catch(() => ({}));
-        if (/UNREGISTERED|INVALID_ARGUMENT|not a valid FCM/i.test(JSON.stringify(j))) dead.push(token);
+        const why = JSON.stringify(j);
+        // Only forget a phone when Google says the app was uninstalled or the token is wrong.
+        if (/UNREGISTERED|not a valid FCM registration token/i.test(why)) dead.push(token);
+        else console.error("push not sent:", r.status, why.slice(0, 300));
       }
     }));
     if (dead.length) await setTokens(identity, tokens.filter((t) => !dead.includes(t)));
@@ -103,14 +106,14 @@ function createPush(pool) {
         if (recent.has(tag)) return;
         recent.set(tag, Date.now());
         if (recent.size > 2000) recent.clear();
-        send(to, { type: "message", from }).catch((e) => console.error("push failed:", e.message));
+        send(to, { type: "message", sender: from }).catch((e) => console.error("push failed:", e.message));
       } else if (key.startsWith("call:")) {
         const callee = key.slice(5);
         const flag = JSON.parse(value);
         const status = String(flag.status || "");
         const data = status === "RINGING"
-          ? { type: "call", from: String(flag.caller || "") }
-          : { type: "call-end", from: String(flag.caller || ""), missed: status === "MISSED" || (status === "ENDED" && !flag.answeredAt) ? "1" : "0" };
+          ? { type: "call", sender: String(flag.caller || "") }
+          : { type: "call-end", sender: String(flag.caller || ""), missed: status === "MISSED" || (status === "ENDED" && !flag.answeredAt) ? "1" : "0" };
         const tag = callee + "|" + flag.startedAt + "|" + status;
         if (recent.has(tag)) return;
         recent.set(tag, Date.now());
