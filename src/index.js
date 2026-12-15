@@ -96,15 +96,18 @@ console.log("Push notifications:", push.enabled() ? "on" : "off (no FIREBASE_SER
 // this includes Cloudflare's TURN relay (for networks where devices can't connect directly),
 // with short-lived passwords so the key itself never leaves the server.
 const STUN = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+const { createTurnPool } = require("./turnpool");
+const turnPool = createTurnPool();
+if (turnPool.enabled()) {
+  turnPool.check();
+  setInterval(() => turnPool.check(), 6 * 3600e3).unref();
+}
 let turnCache = { at: 0, servers: null };
 const turnHits = new Map();
 app.get("/turn", async (req, res) => {
-  // A TURN service with fixed details (e.g. ExpressTurn): TURN_URLS, TURN_USERNAME, TURN_PASSWORD.
-  if (process.env.TURN_URLS && process.env.TURN_USERNAME) {
-    const urls = process.env.TURN_URLS.split(",").map((u) => u.trim()).filter(Boolean)
-      .flatMap((u) => (/^turns?:/.test(u) ? [u] : [`turn:${u}?transport=udp`, `turn:${u}?transport=tcp`]));
-    return res.json({ iceServers: [...STUN, { urls, username: process.env.TURN_USERNAME, credential: process.env.TURN_PASSWORD || "" }], relay: true });
-  }
+  // A TURN service with fixed accounts (e.g. ExpressTurn): TURN_URLS plus TURN_USERNAME/TURN_PASSWORD
+  // and/or TURN_ACCOUNTS. Only accounts the relay accepted are handed out (see turnpool.js).
+  if (turnPool.enabled()) return res.json({ iceServers: [...STUN, ...turnPool.servers()], relay: true });
   const id = process.env.CF_TURN_KEY_ID, secret = process.env.CF_TURN_KEY_SECRET;
   if (!id || !secret) return res.json({ iceServers: STUN, relay: false });
   const ip = req.ip || "?";
