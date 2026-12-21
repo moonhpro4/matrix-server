@@ -430,19 +430,11 @@ function createFilesRouter(pool) {
   router.post("/:id/ack", async (req, res) => {
     if (!checkId(req, res)) return;
     try {
-      const id = req.params.id;
-      if (!s3.enabled()) {
-        await removeFile(id);
-        return res.status(200).json({ deleted: true });
-      }
-      // Delivered: the bucket keeps it for the other person's other devices, the server's disk doesn't.
-      const meta = await getMeta(id);
-      if (meta && !meta.deliveredAt) {
-        meta.deliveredAt = Date.now();
-        await setMeta(id, meta);
-      }
-      if (meta && meta.stored) await fs.promises.rm(filePath(id), { force: true });
-      res.status(200).json({ deleted: false, keptUntil: meta ? (meta.createdAt || 0) + FILE_TTL_MS : null });
+      // The recipient has the file now, so it has done its job: delete it from the cloud
+      // (and the server's disk) right away. The apps keep their own local copies.
+      // Anything never picked up is still cleaned up after FILE_TTL by the sweep.
+      await removeFile(req.params.id);
+      res.status(200).json({ deleted: true });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
