@@ -161,7 +161,9 @@ function createFilesRouter(pool) {
         const id = row.key.slice("filemeta:".length);
         let meta = null;
         try { meta = JSON.parse(await kvdb.decode(row)); } catch {}
-        if (!meta || Date.now() - (meta.createdAt || 0) > FILE_TTL_MS) {
+        // Files saved in a bucket are kept for good (plenty of room on the cloud). Only
+        // abandoned uploads that never made it into a bucket expire after FILE_TTL.
+        if (!meta || (!meta.stored && Date.now() - (meta.createdAt || 0) > FILE_TTL_MS)) {
           await removeFile(id);
           continue;
         }
