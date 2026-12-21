@@ -5,7 +5,8 @@
   "main": "src/index.js",
   "type": "commonjs",
   "scripts": {
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "restore": "node src/restore.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1189.0",
