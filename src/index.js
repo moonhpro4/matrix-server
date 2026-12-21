@@ -98,6 +98,7 @@ console.log("Push notifications:", push.enabled() ? "on" : "off (no FIREBASE_SER
 const STUN = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
 const { createTurnPool } = require("./turnpool");
 const turnPool = createTurnPool();
+const backup = require("./backup");
 if (turnPool.enabled()) {
   turnPool.check();
   setInterval(() => turnPool.check(), 6 * 3600e3).unref();
@@ -334,6 +335,8 @@ const httpServer = app.listen(PORT, async () => {
       await new Promise((r) => setTimeout(r, Math.min(30000, attempt * 3000)));
     }
   }
+  // Daily backup of accounts and messages to the cloud (once the database is ready).
+  backup.start(pool);
 });
 
 // Live meeting connections (WebSocket) share the same port.
