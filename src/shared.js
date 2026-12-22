@@ -44,7 +44,7 @@ async function serverSecret(pool) {
   return s;
 }
 
-function createSharedRouter(pool) {
+function createSharedRouter(pool, sessions) {
   const router = express.Router();
   router.use(express.json({ limit: "10kb" }));
 
@@ -249,7 +249,7 @@ function createSharedRouter(pool) {
     if (!o || o.exp < Date.now()) return res.status(404).json({ error: "This Matrix Shared link has expired. Ask your host for a new one." });
     const m = parseIdentity(o.identity);
     if (!m || !(await getUser(m.prefix))) return res.status(404).json({ error: "This account no longer exists." });
-    res.json({ identity: m.identity });
+    res.json({ identity: m.identity, session: await sessions.start(m, await getUser(m.prefix)) });
   });
 
   return router;

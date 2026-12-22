@@ -81,15 +81,19 @@ pool.on("error", (err) => {
 app.use(cors());
 
 // File relay (see files.js): chunks are streamed to disk, never held in RAM.
-const filesRouter = createFilesRouter(pool);
+const { createSessions } = require("./session");
+const sessions = createSessions(pool);
+console.log("Login check:", sessions.locked ? "on" : "off (AUTH_LOCK isn't on): only counting what it would refuse");
+app.use("/session", sessions.router);
+const filesRouter = createFilesRouter(pool, sessions.signedIn);
 app.use("/files", filesRouter);
 app.use("/account", createAccountRouter(pool, filesRouter.removeFile));
 app.use("/auth", createEmailRouter(pool));
 app.use("/admin", createAdminRouter(pool, filesRouter.removeFile));
 const meetRouter = createMeetRouter(pool);
 app.use("/meet", meetRouter);
-app.use("/shared", createSharedRouter(pool));
-const push = createPush(pool);
+app.use("/shared", createSharedRouter(pool, sessions));
+const push = createPush(pool, sessions);
 app.use("/drive", createDriveRouter(pool, push.driveLogin));
 app.use("/push", push.router);
 console.log("Push notifications:", push.enabled() ? "on" : "off (no FIREBASE_SERVICE_ACCOUNT)");
@@ -176,26 +180,27 @@ async function initDb() {
     .catch((err) => console.error("compressing older values failed:", err.message));
 }
 
-app.get("/kv/:key", async (req, res) => {
+app.get("/kv/:key", sessions.guardKv, async (req, res) => {
   try {
     if (/^(server|shared):/.test(String(req.params.key))) return res.status(403).send("Private.");
     const value = await kvdb.get(pool, req.params.key);
     if (value === null) {
       return res.status(404).send("Not found");
     }
-    res.status(200).send(value);
+    res.status(200).send(req.hide ? sessions.hideSecrets(req.who, req.params.key, value) : value);
   } catch (err) {
     console.error("GET /kv error:", err);
     res.status(500).send("Server error: " + err.message);
   }
 });
 
-app.put("/kv/:key", async (req, res) => {
+app.put("/kv/:key", sessions.guardKv, async (req, res) => {
   try {
     if (adminOnly(req.params.key)) return res.status(403).send("Only the admin can change this.");
     const value = typeof req.body === "string" ? req.body : String(req.body);
     await kvdb.put(pool, req.params.key, value);
     push.onSaved(req.params.key, value);
+    if (req.who && req.params.key.startsWith("messages:")) await sessions.afterMessage(req.who, req.params.key, value).catch((e) => console.error("after message:", e.message));
     res.status(200).send("OK");
   } catch (err) {
     console.error("PUT /kv error:", err);
@@ -206,7 +211,7 @@ app.put("/kv/:key", async (req, res) => {
   }
 });
 
-app.delete("/kv/:key", async (req, res) => {
+app.delete("/kv/:key", sessions.guardKv, async (req, res) => {
   try {
     if (adminOnly(req.params.key)) return res.status(403).send("Only the admin can change this.");
     await pool.query("DELETE FROM kv_store WHERE key = $1", [req.params.key]);
@@ -217,7 +222,7 @@ app.delete("/kv/:key", async (req, res) => {
   }
 });
 
-app.get("/search", async (req, res) => {
+app.get("/search", sessions.signedIn, async (req, res) => {
   const q = (req.query.q || "").toString().trim().toLowerCase();
   if (!q) return res.status(200).json({ results: [] });
 
@@ -249,7 +254,7 @@ app.get("/search", async (req, res) => {
 // Lists the usernames registered under one subdomain, so the app can find
 // the owner of a private subdomain from the subdomain name alone.
 
-app.get("/subdomain/:name/members", async (req, res) => {
+app.get("/subdomain/:name/members", sessions.signedIn, async (req, res) => {
   const name = String(req.params.name || "").trim().toLowerCase();
   if (!name) return res.status(400).json({ error: "subdomain required" });
   try {

@@ -38,14 +38,20 @@ async function accessToken() {
   return access.token;
 }
 
-function createPush(pool) {
+function createPush(pool, sessions) {
   const router = express.Router();
   router.use(express.json({ limit: "4kb" }));
 
   const getTokens = async (identity) => { try { return JSON.parse((await kvdb.get(pool, tokensKey(identity))) || "[]"); } catch { return []; } };
   const setTokens = (identity, list) => kvdb.put(pool, tokensKey(identity), JSON.stringify(list));
 
-  router.post("/register", async (req, res) => {
+  // Only the account itself can have a phone woken for it.
+  const own = (req, res, next) => {
+    if (sessions.locked && String((req.body && req.body.identity) || "").trim().toLowerCase() !== req.who.identity) return res.status(403).json({ error: "That isn't your account." });
+    next();
+  };
+
+  router.post("/register", sessions.signedIn, own, async (req, res) => {
     const identity = String((req.body && req.body.identity) || "").trim().toLowerCase();
     const token = String((req.body && req.body.token) || "").trim();
     if (!identity.includes("@") || token.length < 20 || token.length > 4096) return res.status(400).json({ error: "bad request" });
@@ -90,12 +96,13 @@ function createPush(pool) {
 
   // Called after anything is saved: new messages and call changes wake the other person.
   const recent = new Map();
+  const { parseLoose } = require("./session");
   function onSaved(key, value) {
     if (!enabled()) return;
     try {
       if (key.startsWith("messages:")) {
         const [, a, b] = key.split(":");
-        const list = JSON.parse(value);
+        const list = parseLoose(value);
         const last = Array.isArray(list) && list[list.length - 1];
         if (!last || !last.from) return;
         const from = String(last.from).toLowerCase();
