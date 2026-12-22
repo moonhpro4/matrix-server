@@ -1,0 +1,223 @@
+// Matrix Files: a USB drive paired to one account. The USB app logs in with the account
+// password (first factor) and then the owner's phone approves by matching a number shown on
+// the USB (second factor). Once paired, the drive holds a token and pulls files the owner
+// sends to it. All the pairing/token/inbox state lives in private server: keys.
+const crypto = require("crypto");
+const express = require("express");
+const kvdb = require("./kvdb");
+
+const PAIR_TTL_MS = 5 * 60 * 1000;   // a pending pairing is good for 5 minutes
+const INBOX_MAX = 500;               // most files queued for one drive at once
+
+function parseIdentity(s) {
+  const t = String(s || "").trim().toLowerCase();
+  const at = t.lastIndexOf("@");
+  if (at < 1 || at === t.length - 1) return null;
+  return { identity: t, user: t.slice(0, at), sub: t.slice(at + 1), prefix: `${t.slice(at + 1)}:${t.slice(0, at)}` };
+}
+
+function passwordMatches(password, stored) {
+  const [iter, salt, hash] = String(stored || "").split(".");
+  if (!iter || !salt || !hash) return false;
+  try {
+    const want = Buffer.from(hash, "base64");
+    const got = crypto.pbkdf2Sync(Buffer.from(String(password), "utf8"), Buffer.from(salt, "base64"), Number(iter), want.length, "sha256");
+    return got.length === want.length && crypto.timingSafeEqual(got, want);
+  } catch {
+    return false;
+  }
+}
+
+function createDriveRouter(pool) {
+  const router = express.Router();
+  router.use(express.json({ limit: "1mb" }));
+
+  const reqKey = (id) => "server:drivepair:" + id;
+  const acctKey = (prefix) => "server:drivepairacct:" + prefix;
+  const tokenKey = (t) => "server:drivetoken:" + t;
+  const currentKey = (prefix) => "server:drivecurrent:" + prefix;
+  const inboxKey = (prefix) => "server:driveinbox:" + prefix;
+
+  const load = async (key) => { const j = await kvdb.get(pool, key); if (!j) return null; try { return JSON.parse(j); } catch { return null; } };
+  const save = (key, obj) => kvdb.put(pool, key, JSON.stringify(obj));
+  const del = (key) => pool.query("DELETE FROM kv_store WHERE key = $1", [key]);
+
+  // Checks the account password. Returns the parsed identity, or null.
+  async function verify(account, password) {
+    const who = parseIdentity(account);
+    if (!who) return null;
+    const rec = await load("user:" + who.prefix);
+    if (!rec) return null;
+    const hash = rec.passwordHash || rec.password || "";
+    return passwordMatches(password, hash) ? who : null;
+  }
+
+  // Resolves a drive token (from "Authorization: Bearer <token>") to its account.
+  async function drive(req) {
+    const auth = String(req.headers.authorization || "");
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!token || !/^[a-f0-9]{48}$/.test(token)) return null;
+    const rec = await load(tokenKey(token));
+    return rec ? { ...rec, token } : null;
+  }
+
+  function twoDigits() { return 10 + Math.floor(Math.random() * 90); }
+
+  // ---- Pairing ----
+
+  // The USB app starts pairing with the account password. A number is shown on the USB; the
+  // owner's phone must pick it to finish. (Password alone is never enough to pair.)
+  router.post("/pair/start", async (req, res) => {
+    try {
+      const { account, password } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "That account and password don't match." });
+      const requestId = crypto.randomBytes(16).toString("hex");
+      const code = twoDigits();
+      const choices = new Set([code]);
+      while (choices.size < 3) choices.add(twoDigits());
+      const driveId = crypto.randomBytes(8).toString("hex");
+      await save(reqKey(requestId), {
+        prefix: who.prefix, account: who.identity, code,
+        choices: [...choices].sort(() => Math.random() - 0.5),
+        status: "pending", createdAt: Date.now(), driveId, token: null,
+      });
+      await save(acctKey(who.prefix), { requestId, at: Date.now() });
+      res.json({ requestId, number: code, driveId });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // The USB app polls this until the owner approves (or denies). requestId is the secret.
+  router.get("/pair/poll/:requestId", async (req, res) => {
+    try {
+      const r = await load(reqKey(req.params.requestId));
+      if (!r) return res.json({ status: "gone" });
+      if (r.status === "pending" && Date.now() - r.createdAt > PAIR_TTL_MS) return res.json({ status: "expired" });
+      if (r.status === "approved") {
+        await del(reqKey(req.params.requestId)); // one-time hand-off of the token
+        return res.json({ status: "approved", driveToken: r.token, driveId: r.driveId });
+      }
+      res.json({ status: r.status });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // The phone asks whether a drive login is waiting (and gets the numbers to choose from).
+  router.post("/pair/pending", async (req, res) => {
+    try {
+      const { account, password } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const ptr = await load(acctKey(who.prefix));
+      const r = ptr ? await load(reqKey(ptr.requestId)) : null;
+      if (!r || r.status !== "pending" || Date.now() - r.createdAt > PAIR_TTL_MS) return res.json({ pending: false });
+      res.json({ pending: true, requestId: ptr.requestId, choices: r.choices });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // "Yes, this is me" + the number from the USB screen. Right number → a drive token is minted.
+  router.post("/pair/approve", async (req, res) => {
+    try {
+      const { account, password, requestId, pick } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const r = await load(reqKey(requestId));
+      if (!r || r.prefix !== who.prefix || r.status !== "pending") return res.status(410).json({ error: "This login request is no longer waiting." });
+      if (Date.now() - r.createdAt > PAIR_TTL_MS) return res.status(410).json({ error: "The login request timed out." });
+      if (Number(pick) !== r.code) return res.json({ ok: false, error: "That's not the number on the drive." });
+      const token = crypto.randomBytes(24).toString("hex");
+      r.status = "approved"; r.token = token;
+      await save(reqKey(requestId), r);
+      await save(tokenKey(token), { prefix: who.prefix, account: who.identity, driveId: r.driveId, createdAt: Date.now() });
+      await save(currentKey(who.prefix), { token, driveId: r.driveId, at: Date.now() });
+      await del(acctKey(who.prefix));
+      res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // "No, that's not me" → the USB login is refused.
+  router.post("/pair/deny", async (req, res) => {
+    try {
+      const { account, password, requestId } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const r = await load(reqKey(requestId));
+      if (r && r.prefix === who.prefix) { r.status = "denied"; await save(reqKey(requestId), r); }
+      await del(acctKey(who.prefix));
+      res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // Is a drive currently paired to this account? (For the phone's Matrix Files screen.)
+  router.post("/status", async (req, res) => {
+    try {
+      const { account, password } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const cur = await load(currentKey(who.prefix));
+      const inbox = (await load(inboxKey(who.prefix))) || [];
+      res.json({ paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // Unpair / wipe the drive's access (from the phone).
+  router.post("/unpair", async (req, res) => {
+    try {
+      const { account, password } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const cur = await load(currentKey(who.prefix));
+      if (cur) await del(tokenKey(cur.token));
+      await del(currentKey(who.prefix));
+      res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // ---- Sending files to the drive ----
+
+  // The phone sends a file (already uploaded via /files) to its drive, with where to put it.
+  router.post("/inbox/send", async (req, res) => {
+    try {
+      const { account, password, fileId, name, size, mime, dest } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "Wrong password." });
+      if (!/^[a-f0-9]{32}$/.test(String(fileId || ""))) return res.status(400).json({ error: "Bad file id." });
+      const cur = await load(currentKey(who.prefix));
+      if (!cur) return res.status(409).json({ error: "No drive is paired." });
+      const list = (await load(inboxKey(who.prefix))) || [];
+      if (list.length >= INBOX_MAX) return res.status(429).json({ error: "The drive's queue is full." });
+      // Keep the destination inside the drive: no absolute paths, no "..".
+      const folder = String(dest || "").replace(/\\/g, "/").split("/").map((p) => p.trim())
+        .filter((p) => p && p !== "." && p !== "..").join("/").slice(0, 200);
+      list.push({ fileId, name: String(name || "file").slice(0, 200), size: Number(size) || 0, mime: String(mime || "application/octet-stream").slice(0, 100), dest: folder, at: Date.now() });
+      await save(inboxKey(who.prefix), list);
+      res.json({ ok: true, queued: list.length });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // The USB app pulls the list of files waiting for it.
+  router.get("/inbox", async (req, res) => {
+    try {
+      const d = await drive(req);
+      if (!d) return res.status(401).json({ error: "Not a paired drive." });
+      const list = (await load(inboxKey(d.prefix))) || [];
+      res.json({ files: list });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // The USB app says "I've written this one to the drive" → it leaves the queue.
+  router.post("/inbox/ack", async (req, res) => {
+    try {
+      const d = await drive(req);
+      if (!d) return res.status(401).json({ error: "Not a paired drive." });
+      const fileId = String((req.body || {}).fileId || "");
+      const list = (await load(inboxKey(d.prefix))) || [];
+      const next = list.filter((f) => f.fileId !== fileId);
+      await save(inboxKey(d.prefix), next);
+      res.json({ ok: true, queued: next.length });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  return router;
+}
+
+module.exports = { createDriveRouter };

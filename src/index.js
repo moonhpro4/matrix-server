@@ -12,6 +12,7 @@ const { createAdminRouter, adminOnly } = require("./admin");
 const { createAccountRouter } = require("./accounts");
 const { createMeetRouter } = require("./meet");
 const { createSharedRouter } = require("./shared");
+const { createDriveRouter } = require("./drive");
 const { createPush } = require("./push");
 // Checked once at start (not on every ping: the bucket's free plan counts requests).
 let bucketStatus = "checking";
@@ -88,6 +89,7 @@ app.use("/admin", createAdminRouter(pool, filesRouter.removeFile));
 const meetRouter = createMeetRouter(pool);
 app.use("/meet", meetRouter);
 app.use("/shared", createSharedRouter(pool));
+app.use("/drive", createDriveRouter(pool));
 const push = createPush(pool);
 app.use("/push", push.router);
 console.log("Push notifications:", push.enabled() ? "on" : "off (no FIREBASE_SERVICE_ACCOUNT)");
