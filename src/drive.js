@@ -29,7 +29,7 @@ function passwordMatches(password, stored) {
   }
 }
 
-function createDriveRouter(pool) {
+function createDriveRouter(pool, onLogin = () => {}) {
   const router = express.Router();
   router.use(express.json({ limit: "1mb" }));
 
@@ -114,6 +114,7 @@ function createDriveRouter(pool) {
         status: "pending", createdAt: Date.now(), driveId, token: null,
       });
       await save(acctKey(who.prefix), { requestId, at: Date.now() });
+      onLogin(who.identity); // the phone buzzes: "is this you?"
       res.json({ requestId, number: code, driveId });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -192,7 +193,7 @@ function createDriveRouter(pool) {
       if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const cur = await load(currentKey(who.prefix));
       const inbox = (await load(inboxKey(who.prefix))) || [];
-      res.json({ paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length });
+      res.json({ paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length, queuedIds: inbox.map((f) => f.fileId) });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 

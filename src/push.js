@@ -122,7 +122,9 @@ function createPush(pool) {
     } catch { /* not something we push for */ }
   }
 
-  return { router, onSaved, enabled };
+  const driveLogin = (identity) => send(identity, { type: "drive-login" }).catch((e) => console.error("push failed:", e.message));
+
+  return { router, onSaved, driveLogin, enabled };
 }
 
 module.exports = { createPush };
