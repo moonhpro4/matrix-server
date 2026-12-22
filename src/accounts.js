@@ -110,4 +110,4 @@ function createAccountRouter(pool, removeFile) {
   return router;
 }
 
-module.exports = { createAccountRouter, purgeAccount, parseIdentity, OFFICIAL };
+module.exports = { createAccountRouter, purgeAccount, parseIdentity, passwordMatches, OFFICIAL };

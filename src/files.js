@@ -77,7 +77,7 @@ function initRateLimit(req, res, next) {
   next();
 }
 
-function createFilesRouter(pool) {
+function createFilesRouter(pool, signedIn) {
   const router = express.Router();
   const json = express.json({ limit: "10kb" });
   const uploading = new Set(); // one chunk upload at a time per file (old clients)
@@ -207,7 +207,7 @@ function createFilesRouter(pool) {
     return true;
   }
 
-  router.post("/init", json, initRateLimit, async (req, res) => {
+  router.post("/init", signedIn, json, initRateLimit, async (req, res) => {
     try {
       const size = Number(req.body && req.body.size);
       if (!Number.isInteger(size) || size < 1) {
@@ -429,7 +429,7 @@ function createFilesRouter(pool) {
   });
 
   // The recipient has the file: delete the server's copy.
-  router.post("/:id/ack", async (req, res) => {
+  router.post("/:id/ack", signedIn, async (req, res) => {
     if (!checkId(req, res)) return;
     try {
       const id = req.params.id;
@@ -450,7 +450,7 @@ function createFilesRouter(pool) {
     }
   });
 
-  router.delete("/:id", async (req, res) => {
+  router.delete("/:id", signedIn, async (req, res) => {
     if (!checkId(req, res)) return;
     try {
       await removeFile(req.params.id);
