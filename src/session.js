@@ -309,7 +309,7 @@ function createSessions(pool) {
     res.json({ ok: true });
   });
 
-  return { router, guardKv, signedIn, hideSecrets, afterMessage, start, whoIs, user, locked: LOCKED };
+  return { router, check, guardKv, signedIn, hideSecrets, afterMessage, start, whoIs, user, locked: LOCKED };
 }
 
 module.exports = { createSessions, parseLoose };

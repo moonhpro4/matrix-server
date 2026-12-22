@@ -6,30 +6,14 @@
 const crypto = require("crypto");
 const express = require("express");
 const kvdb = require("./kvdb");
+const { parseIdentity } = require("./accounts");
+const { sendEmail } = require("./email");
 
 const PAIR_TTL_MS = 5 * 60 * 1000;   // a pending pairing is good for 5 minutes
+const RESET_WAIT_MS = Number(process.env.DRIVE_RESET_WAIT_MS) || 24 * 3600 * 1000; // before a new phone can take over
 const INBOX_MAX = 500;               // most files queued for one drive at once
 
-function parseIdentity(s) {
-  const t = String(s || "").trim().toLowerCase();
-  const at = t.lastIndexOf("@");
-  if (at < 1 || at === t.length - 1) return null;
-  return { identity: t, user: t.slice(0, at), sub: t.slice(at + 1), prefix: `${t.slice(at + 1)}:${t.slice(0, at)}` };
-}
-
-function passwordMatches(password, stored) {
-  const [iter, salt, hash] = String(stored || "").split(".");
-  if (!iter || !salt || !hash) return false;
-  try {
-    const want = Buffer.from(hash, "base64");
-    const got = crypto.pbkdf2Sync(Buffer.from(String(password), "utf8"), Buffer.from(salt, "base64"), Number(iter), want.length, "sha256");
-    return got.length === want.length && crypto.timingSafeEqual(got, want);
-  } catch {
-    return false;
-  }
-}
-
-function createDriveRouter(pool, onLogin = () => {}) {
+function createDriveRouter(pool, sessions, { onLogin = () => {}, onReset = () => {} } = {}) {
   const router = express.Router();
   router.use(express.json({ limit: "1mb" }));
 
@@ -46,14 +30,20 @@ function createDriveRouter(pool, onLogin = () => {}) {
   const save = (key, obj) => kvdb.put(pool, key, JSON.stringify(obj));
   const del = (key) => pool.query("DELETE FROM kv_store WHERE key = $1", [key]);
 
-  // Checks the account password. Returns the parsed identity, or null.
-  async function verify(account, password) {
-    const who = parseIdentity(account);
-    if (!who) return null;
-    const rec = await load("user:" + who.prefix);
-    if (!rec) return null;
-    const hash = rec.passwordHash || rec.password || "";
-    return passwordMatches(password, hash) ? who : null;
+  // Checks the account password, with the same limit on guesses as logging in. Answers the
+  // request itself when it's wrong.
+  async function verify(req, res) {
+    const ok = await sessions.check(req.body || {}, res, req);
+    return ok ? ok.who : null;
+  }
+
+  // One change to an account's queue at a time, so files sent together aren't lost.
+  const lines = new Map();
+  function inLine(prefix, fn) {
+    const run = (lines.get(prefix) || Promise.resolve()).then(fn, fn), end = run.catch(() => {});
+    lines.set(prefix, end);
+    end.then(() => { if (lines.get(prefix) === end) lines.delete(prefix); });
+    return run;
   }
 
   // Checks the phone's secret. The password is deliberately not accepted here.
@@ -81,16 +71,65 @@ function createDriveRouter(pool, onLogin = () => {}) {
   // Turning Matrix Files on. Only the first phone can do this; the secret is shown once.
   router.post("/phone/claim", async (req, res) => {
     try {
-      const { account, password } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "That account and password don't match." });
+      const who = await verify(req, res);
+      if (!who) return;
       const secret = crypto.randomBytes(32).toString("hex");
       const r = await pool.query(
         "INSERT INTO kv_store (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
         [phoneKey(who.prefix), JSON.stringify({ hash: sha(secret), at: Date.now() })]
       );
-      if (!r.rowCount) return res.status(409).json({ error: "Matrix Files is already on for this account on another phone." });
+      if (!r.rowCount) return res.status(409).json({ error: "Matrix Files is already on for this account on another phone.", other: true });
       res.json({ secret });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // Lost phone: a new phone asks to take over with the password, waits a day, and then gets it.
+  // The old phone is told and can stop it, so a stolen password alone can't do this quietly.
+  // Changing the password also stops it.
+  const resetKey = (prefix) => "server:drivereset:" + prefix;
+  const pwTag = async (prefix) => sha("reset:" + ((await load("user:" + prefix)) || {}).passwordHash);
+  router.post("/phone/reset", async (req, res) => {
+    try {
+      const who = await verify(req, res);
+      if (!who) return;
+      if (!(await load(phoneKey(who.prefix)))) return res.status(409).json({ error: "Matrix Files isn't on yet. Just turn it on." });
+      const ticket = crypto.randomBytes(32).toString("hex"), readyAt = Date.now() + RESET_WAIT_MS;
+      await save(resetKey(who.prefix), { hash: sha(ticket), readyAt, pw: await pwTag(who.prefix) });
+      onReset(who.identity);
+      const u = await load("user:" + who.prefix);
+      if (u && u.email) sendEmail(u.email, "A new phone wants to use Matrix Files",
+        `A new phone asked to take over Matrix Files for ${who.identity}. It can do that in 24 hours.\n\n` +
+        `If this was you, you don't need to do anything.\nIf it wasn't, change your Matrix password now. That stops it.\n`).catch((e) => console.error("reset email:", e.message));
+      res.json({ ticket, readyAt, waitMs: RESET_WAIT_MS });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  router.post("/phone/reset/finish", async (req, res) => {
+    try {
+      const { account, ticket } = req.body || {};
+      const who = parseIdentity(account), r = who && (await load(resetKey(who.prefix)));
+      if (!r || r.hash !== sha(ticket) || r.pw !== (await pwTag(who.prefix))) return res.status(410).json({ error: "This request was stopped. You can ask again." });
+      if (Date.now() < r.readyAt) return res.status(425).json({ error: "Not yet.", waitMs: r.readyAt - Date.now() });
+      if (!(await pool.query("DELETE FROM kv_store WHERE key = $1", [resetKey(who.prefix)])).rowCount) return res.status(410).json({ error: "This request was stopped. You can ask again." });
+      const secret = crypto.randomBytes(32).toString("hex");
+      await inLine(who.prefix, async () => {
+        // The old phone, its drive and anything still waiting for that drive are all let go.
+        const cur = await load(currentKey(who.prefix));
+        if (cur) await del(tokenKey(cur.token));
+        for (const k of [currentKey, inboxKey, spaceKey, acctKey]) await del(k(who.prefix));
+        await save(phoneKey(who.prefix), { hash: sha(secret), at: Date.now() });
+      });
+      res.json({ secret });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  // Needs the old phone and the password, so a thief holding the phone can't keep you out.
+  router.post("/phone/reset/stop", async (req, res) => {
+    try {
+      const { account, secret } = req.body || {};
+      if (!(await phone(account, secret))) return res.status(401).json({ error: "This phone can't manage that drive." });
+      const who = await verify(req, res);
+      if (!who) return;
+      await del(resetKey(who.prefix));
+      res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -100,9 +139,8 @@ function createDriveRouter(pool, onLogin = () => {}) {
   // owner's phone must pick it to finish. (Password alone is never enough to pair.)
   router.post("/pair/start", async (req, res) => {
     try {
-      const { account, password } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "That account and password don't match." });
+      const who = await verify(req, res);
+      if (!who) return;
       if (!(await load(phoneKey(who.prefix)))) return res.status(409).json({ error: "Turn on Matrix Files in the app on your phone first." });
       const requestId = crypto.randomBytes(16).toString("hex");
       const code = twoDigits();
@@ -195,7 +233,9 @@ function createDriveRouter(pool, onLogin = () => {}) {
       if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const cur = await load(currentKey(who.prefix));
       const inbox = (await load(inboxKey(who.prefix))) || [];
-      res.json({ paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length, queuedIds: inbox.map((f) => f.fileId), room: cur ? await room(who.prefix, inbox) : null, maxFile: ((await load(spaceKey(who.prefix))) || {}).maxFile || null });
+      const reset = await load(resetKey(who.prefix));
+      const resetIn = reset && reset.pw === (await pwTag(who.prefix)) ? Math.max(0, reset.readyAt - Date.now()) : null;
+      res.json({ resetIn, paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length, queuedIds: inbox.map((f) => f.fileId), room: cur ? await room(who.prefix, inbox) : null, maxFile: ((await load(spaceKey(who.prefix))) || {}).maxFile || null });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -235,16 +275,18 @@ function createDriveRouter(pool, onLogin = () => {}) {
       if (!Number.isSafeInteger(size) || size < 1) return res.status(400).json({ error: "Bad file size." });
       const cur = await load(currentKey(who.prefix));
       if (!cur) return res.status(409).json({ error: "No drive is paired." });
-      const list = (await load(inboxKey(who.prefix))) || [];
-      if (list.length >= INBOX_MAX) return res.status(429).json({ error: "The drive's queue is full." });
-      const left = await room(who.prefix, list);
-      if (left !== null && size > left) return res.status(413).json({ error: "That file doesn't fit on the drive." });
-      // Keep the destination inside the drive: no absolute paths, no "..".
-      const folder = String(dest || "").replace(/\\/g, "/").split("/").map((p) => p.trim())
-        .filter((p) => p && p !== "." && p !== "..").join("/").slice(0, 200);
-      list.push({ fileId, pieces: parts, name: String(name || "file").slice(0, 200), size: Number(size) || 0, mime: String(mime || "application/octet-stream").slice(0, 100), dest: folder, at: Date.now() });
-      await save(inboxKey(who.prefix), list);
-      res.json({ ok: true, queued: list.length });
+      await inLine(who.prefix, async () => {
+        const list = (await load(inboxKey(who.prefix))) || [];
+        if (list.length >= INBOX_MAX) return res.status(429).json({ error: "The drive's queue is full." });
+        const left = await room(who.prefix, list);
+        if (left !== null && size > left) return res.status(413).json({ error: "That file doesn't fit on the drive." });
+        // Keep the destination inside the drive: no absolute paths, no "..".
+        const folder = String(dest || "").replace(/\\/g, "/").split("/").map((p) => p.trim())
+          .filter((p) => p && p !== "." && p !== "..").join("/").slice(0, 200);
+        list.push({ fileId, pieces: parts, name: String(name || "file").slice(0, 200), size: Number(size) || 0, mime: String(mime || "application/octet-stream").slice(0, 100), dest: folder, at: Date.now() });
+        await save(inboxKey(who.prefix), list);
+        res.json({ ok: true, queued: list.length });
+      });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -269,10 +311,12 @@ function createDriveRouter(pool, onLogin = () => {}) {
       const d = await drive(req);
       if (!d) return res.status(401).json({ error: "Not a paired drive." });
       const fileId = String((req.body || {}).fileId || "");
-      const list = (await load(inboxKey(d.prefix))) || [];
-      const next = list.filter((f) => f.fileId !== fileId);
-      await save(inboxKey(d.prefix), next);
-      res.json({ ok: true, queued: next.length });
+      await inLine(d.prefix, async () => {
+        const list = (await load(inboxKey(d.prefix))) || [];
+        const next = list.filter((f) => f.fileId !== fileId);
+        await save(inboxKey(d.prefix), next);
+        res.json({ ok: true, queued: next.length });
+      });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 

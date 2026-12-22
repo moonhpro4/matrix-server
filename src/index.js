@@ -94,7 +94,7 @@ const meetRouter = createMeetRouter(pool);
 app.use("/meet", meetRouter);
 app.use("/shared", createSharedRouter(pool, sessions));
 const push = createPush(pool, sessions);
-app.use("/drive", createDriveRouter(pool, push.driveLogin));
+app.use("/drive", createDriveRouter(pool, sessions, { onLogin: push.driveLogin, onReset: push.driveReset }));
 app.use("/push", push.router);
 console.log("Push notifications:", push.enabled() ? "on" : "off (no FIREBASE_SERVICE_ACCOUNT)");
 

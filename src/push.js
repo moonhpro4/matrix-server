@@ -81,7 +81,7 @@ function createPush(pool, sessions) {
       const r = await fetch(`https://fcm.googleapis.com/v1/projects/${account.project_id}/messages:send`, {
         method: "POST",
         headers: { Authorization: "Bearer " + at, "Content-Type": "application/json" },
-        body: JSON.stringify({ message: { token, data, android: { priority: "HIGH", ttl: data.type === "message" ? "3600s" : "60s" } } }),
+        body: JSON.stringify({ message: { token, data, android: { priority: "HIGH", ttl: { message: "3600s", "drive-reset": "86400s" }[data.type] || "60s" } } }),
       }).catch(() => null);
       if (r && !r.ok) {
         const j = await r.json().catch(() => ({}));
@@ -131,7 +131,9 @@ function createPush(pool, sessions) {
 
   const driveLogin = (identity) => send(identity, { type: "drive-login" }).catch((e) => console.error("push failed:", e.message));
 
-  return { router, onSaved, driveLogin, enabled };
+  const driveReset = (identity) => send(identity, { type: "drive-reset" }).catch((e) => console.error("push failed:", e.message));
+
+  return { router, onSaved, driveLogin, driveReset, enabled };
 }
 
 module.exports = { createPush };
