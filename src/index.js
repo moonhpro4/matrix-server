@@ -293,7 +293,7 @@ app.get("/rryyt", async (req, res) => {
     dbError,
     fileStorageConfigured: storageConfigured(),
     fileStorage: s3.enabled()
-      ? "bucket (kept 30 days) with this server as a fast cache"
+      ? "bucket (kept for good) with this server as a fast cache"
       : "relay on this server (deleted after the recipient downloads)",
     bucket: s3.enabled() ? bucketStatus : "not configured",
     diskFreeBytes: diskInfo().freeBytes,

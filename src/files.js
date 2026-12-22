@@ -11,7 +11,7 @@ const kvdb = require("./kvdb");
 
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES || 2 * 1024 * 1024 * 1024); // 2 GB
 const CHUNK_BYTES = Number(process.env.FILE_CHUNK_BYTES || 8 * 1024 * 1024); // 8 MB
-// With a bucket, files are kept 30 days (so other devices can still get them); without, 7.
+// With a bucket, files are kept for good; without one, 7 days.
 const FILE_TTL_MS = Number(process.env.FILE_TTL_HOURS || (s3.enabled() ? 24 * 30 : 24 * 7)) * 3600 * 1000;
 // Each bucket has a size limit (S3_LIMIT_GB, S3_2_LIMIT_GB ...). Past 90% the oldest delivered files go first.
 const INIT_LIMIT_PER_HOUR = Number(process.env.FILE_INIT_LIMIT_PER_HOUR || 60);
