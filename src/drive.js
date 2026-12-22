@@ -1,6 +1,7 @@
 // Matrix Files: a USB drive paired to one account. The USB app logs in with the account
 // password (first factor) and then the owner's phone approves by matching a number shown on
-// the USB (second factor). Once paired, the drive holds a token and pulls files the owner
+// the USB (second factor). The phone proves itself with a secret it got when it turned Matrix
+// Files on: the first phone claims the account, and the password alone can't claim it again. Once paired, the drive holds a token and pulls files the owner
 // sends to it. All the pairing/token/inbox state lives in private server: keys.
 const crypto = require("crypto");
 const express = require("express");
@@ -37,6 +38,8 @@ function createDriveRouter(pool) {
   const tokenKey = (t) => "server:drivetoken:" + t;
   const currentKey = (prefix) => "server:drivecurrent:" + prefix;
   const inboxKey = (prefix) => "server:driveinbox:" + prefix;
+  const phoneKey = (prefix) => "server:drivephone:" + prefix;
+  const sha = (t) => crypto.createHash("sha256").update(String(t)).digest("hex");
 
   const load = async (key) => { const j = await kvdb.get(pool, key); if (!j) return null; try { return JSON.parse(j); } catch { return null; } };
   const save = (key, obj) => kvdb.put(pool, key, JSON.stringify(obj));
@@ -52,6 +55,15 @@ function createDriveRouter(pool) {
     return passwordMatches(password, hash) ? who : null;
   }
 
+  // Checks the phone's secret. The password is deliberately not accepted here.
+  async function phone(account, secret) {
+    const who = parseIdentity(account);
+    if (!who || !/^[a-f0-9]{64}$/.test(String(secret || ""))) return null;
+    const rec = await load(phoneKey(who.prefix));
+    if (!rec) return null;
+    return crypto.timingSafeEqual(Buffer.from(rec.hash, "hex"), Buffer.from(sha(secret), "hex")) ? who : null;
+  }
+
   // Resolves a drive token (from "Authorization: Bearer <token>") to its account.
   async function drive(req) {
     const auth = String(req.headers.authorization || "");
@@ -61,7 +73,25 @@ function createDriveRouter(pool) {
     return rec ? { ...rec, token } : null;
   }
 
-  function twoDigits() { return 10 + Math.floor(Math.random() * 90); }
+  function twoDigits() { return crypto.randomInt(10, 100); }
+
+  // ---- The owner's phone ----
+
+  // Turning Matrix Files on. Only the first phone can do this; the secret is shown once.
+  router.post("/phone/claim", async (req, res) => {
+    try {
+      const { account, password } = req.body || {};
+      const who = await verify(account, password);
+      if (!who) return res.status(401).json({ error: "That account and password don't match." });
+      const secret = crypto.randomBytes(32).toString("hex");
+      const r = await pool.query(
+        "INSERT INTO kv_store (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+        [phoneKey(who.prefix), JSON.stringify({ hash: sha(secret), at: Date.now() })]
+      );
+      if (!r.rowCount) return res.status(409).json({ error: "Matrix Files is already on for this account on another phone." });
+      res.json({ secret });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
 
   // ---- Pairing ----
 
@@ -72,6 +102,7 @@ function createDriveRouter(pool) {
       const { account, password } = req.body || {};
       const who = await verify(account, password);
       if (!who) return res.status(401).json({ error: "That account and password don't match." });
+      if (!(await load(phoneKey(who.prefix)))) return res.status(409).json({ error: "Turn on Matrix Files in the app on your phone first." });
       const requestId = crypto.randomBytes(16).toString("hex");
       const code = twoDigits();
       const choices = new Set([code]);
@@ -104,9 +135,9 @@ function createDriveRouter(pool) {
   // The phone asks whether a drive login is waiting (and gets the numbers to choose from).
   router.post("/pair/pending", async (req, res) => {
     try {
-      const { account, password } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const { account, secret } = req.body || {};
+      const who = await phone(account, secret);
+      if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const ptr = await load(acctKey(who.prefix));
       const r = ptr ? await load(reqKey(ptr.requestId)) : null;
       if (!r || r.status !== "pending" || Date.now() - r.createdAt > PAIR_TTL_MS) return res.json({ pending: false });
@@ -117,13 +148,19 @@ function createDriveRouter(pool) {
   // "Yes, this is me" + the number from the USB screen. Right number → a drive token is minted.
   router.post("/pair/approve", async (req, res) => {
     try {
-      const { account, password, requestId, pick } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const { account, secret, requestId, pick } = req.body || {};
+      const who = await phone(account, secret);
+      if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const r = await load(reqKey(requestId));
       if (!r || r.prefix !== who.prefix || r.status !== "pending") return res.status(410).json({ error: "This login request is no longer waiting." });
       if (Date.now() - r.createdAt > PAIR_TTL_MS) return res.status(410).json({ error: "The login request timed out." });
-      if (Number(pick) !== r.code) return res.json({ ok: false, error: "That's not the number on the drive." });
+      if (Number(pick) !== r.code) {
+        // One try only: a guess ends this login.
+        r.status = "denied"; await save(reqKey(requestId), r); await del(acctKey(who.prefix));
+        return res.json({ ok: false, error: "That's not the number on the drive. The login was cancelled." });
+      }
+      const old = await load(currentKey(who.prefix));
+      if (old) await del(tokenKey(old.token)); // one drive at a time: the old one stops working
       const token = crypto.randomBytes(24).toString("hex");
       r.status = "approved"; r.token = token;
       await save(reqKey(requestId), r);
@@ -137,9 +174,9 @@ function createDriveRouter(pool) {
   // "No, that's not me" → the USB login is refused.
   router.post("/pair/deny", async (req, res) => {
     try {
-      const { account, password, requestId } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const { account, secret, requestId } = req.body || {};
+      const who = await phone(account, secret);
+      if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const r = await load(reqKey(requestId));
       if (r && r.prefix === who.prefix) { r.status = "denied"; await save(reqKey(requestId), r); }
       await del(acctKey(who.prefix));
@@ -150,9 +187,9 @@ function createDriveRouter(pool) {
   // Is a drive currently paired to this account? (For the phone's Matrix Files screen.)
   router.post("/status", async (req, res) => {
     try {
-      const { account, password } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const { account, secret } = req.body || {};
+      const who = await phone(account, secret);
+      if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const cur = await load(currentKey(who.prefix));
       const inbox = (await load(inboxKey(who.prefix))) || [];
       res.json({ paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length });
@@ -162,9 +199,9 @@ function createDriveRouter(pool) {
   // Unpair / wipe the drive's access (from the phone).
   router.post("/unpair", async (req, res) => {
     try {
-      const { account, password } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const { account, secret } = req.body || {};
+      const who = await phone(account, secret);
+      if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const cur = await load(currentKey(who.prefix));
       if (cur) await del(tokenKey(cur.token));
       await del(currentKey(who.prefix));
@@ -177,9 +214,9 @@ function createDriveRouter(pool) {
   // The phone sends a file (already uploaded via /files) to its drive, with where to put it.
   router.post("/inbox/send", async (req, res) => {
     try {
-      const { account, password, fileId, name, size, mime, dest } = req.body || {};
-      const who = await verify(account, password);
-      if (!who) return res.status(401).json({ error: "Wrong password." });
+      const { account, secret, fileId, name, size, mime, dest } = req.body || {};
+      const who = await phone(account, secret);
+      if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       if (!/^[a-f0-9]{32}$/.test(String(fileId || ""))) return res.status(400).json({ error: "Bad file id." });
       const cur = await load(currentKey(who.prefix));
       if (!cur) return res.status(409).json({ error: "No drive is paired." });
