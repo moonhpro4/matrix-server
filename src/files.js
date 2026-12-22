@@ -14,7 +14,7 @@ const CHUNK_BYTES = Number(process.env.FILE_CHUNK_BYTES || 8 * 1024 * 1024); // 
 // With a bucket, files are kept 30 days (so other devices can still get them); without, 7.
 const FILE_TTL_MS = Number(process.env.FILE_TTL_HOURS || (s3.enabled() ? 24 * 30 : 24 * 7)) * 3600 * 1000;
 // Each bucket has a size limit (S3_LIMIT_GB, S3_2_LIMIT_GB ...). Past 90% the oldest delivered files go first.
-const INIT_LIMIT_PER_HOUR = Number(process.env.FILE_INIT_LIMIT_PER_HOUR || 60);
+const INIT_LIMIT_PER_HOUR = Number(process.env.FILE_INIT_LIMIT_PER_HOUR || 1200);
 const FILE_DIR = process.env.FILE_DIR || path.join(os.tmpdir(), "matrix-files");
 // Keep this much disk free so the server itself never runs out of space.
 const DISK_RESERVE_BYTES = Number(process.env.FILE_DISK_RESERVE_BYTES || 256 * 1024 * 1024);
@@ -444,7 +444,7 @@ function createFilesRouter(pool) {
         await setMeta(id, meta);
       }
       if (meta && meta.stored) await fs.promises.rm(filePath(id), { force: true });
-      res.status(200).json({ deleted: false, keptUntil: meta ? (meta.createdAt || 0) + FILE_TTL_MS : null });
+      res.status(200).json({ deleted: false, stored: !!(meta && meta.stored), keptUntil: meta ? (meta.createdAt || 0) + FILE_TTL_MS : null });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

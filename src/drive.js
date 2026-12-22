@@ -38,6 +38,7 @@ function createDriveRouter(pool, onLogin = () => {}) {
   const tokenKey = (t) => "server:drivetoken:" + t;
   const currentKey = (prefix) => "server:drivecurrent:" + prefix;
   const inboxKey = (prefix) => "server:driveinbox:" + prefix;
+  const spaceKey = (prefix) => "server:drivespace:" + prefix;
   const phoneKey = (prefix) => "server:drivephone:" + prefix;
   const sha = (t) => crypto.createHash("sha256").update(String(t)).digest("hex");
 
@@ -160,6 +161,7 @@ function createDriveRouter(pool, onLogin = () => {}) {
         r.status = "denied"; await save(reqKey(requestId), r); await del(acctKey(who.prefix));
         return res.json({ ok: false, error: "That's not the number on the drive. The login was cancelled." });
       }
+      await del(spaceKey(who.prefix));
       const old = await load(currentKey(who.prefix));
       if (old) await del(tokenKey(old.token)); // one drive at a time: the old one stops working
       const token = crypto.randomBytes(24).toString("hex");
@@ -193,7 +195,7 @@ function createDriveRouter(pool, onLogin = () => {}) {
       if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       const cur = await load(currentKey(who.prefix));
       const inbox = (await load(inboxKey(who.prefix))) || [];
-      res.json({ paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length, queuedIds: inbox.map((f) => f.fileId) });
+      res.json({ paired: !!cur, driveId: cur ? cur.driveId : null, queued: inbox.length, queuedIds: inbox.map((f) => f.fileId), room: cur ? await room(who.prefix, inbox) : null, maxFile: ((await load(spaceKey(who.prefix))) || {}).maxFile || null });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -212,21 +214,35 @@ function createDriveRouter(pool, onLogin = () => {}) {
 
   // ---- Sending files to the drive ----
 
+  // Room for one more file: what the drive last said is free, less what's already on its way.
+  // Null until a drive has reported in.
+  async function room(prefix, list) {
+    const s = await load(spaceKey(prefix));
+    if (!s) return null;
+    return Math.max(0, Math.min(s.free - list.reduce((n, f) => n + f.size, 0), s.maxFile || Infinity));
+  }
+
   // The phone sends a file (already uploaded via /files) to its drive, with where to put it.
   router.post("/inbox/send", async (req, res) => {
     try {
-      const { account, secret, fileId, name, size, mime, dest } = req.body || {};
+      const { account, secret, fileId, pieces, name, size, mime, dest } = req.body || {};
       const who = await phone(account, secret);
       if (!who) return res.status(401).json({ error: "This phone can't manage that drive." });
       if (!/^[a-f0-9]{32}$/.test(String(fileId || ""))) return res.status(400).json({ error: "Bad file id." });
+      // A big file comes as several uploads, in order. The first one's id stands for the file.
+      const parts = Array.isArray(pieces) && pieces.length ? pieces.map(String) : [fileId];
+      if (parts.length > 20000 || parts[0] !== fileId || parts.some((p) => !/^[a-f0-9]{32}$/.test(p))) return res.status(400).json({ error: "Bad file pieces." });
+      if (!Number.isSafeInteger(size) || size < 1) return res.status(400).json({ error: "Bad file size." });
       const cur = await load(currentKey(who.prefix));
       if (!cur) return res.status(409).json({ error: "No drive is paired." });
       const list = (await load(inboxKey(who.prefix))) || [];
       if (list.length >= INBOX_MAX) return res.status(429).json({ error: "The drive's queue is full." });
+      const left = await room(who.prefix, list);
+      if (left !== null && size > left) return res.status(413).json({ error: "That file doesn't fit on the drive." });
       // Keep the destination inside the drive: no absolute paths, no "..".
       const folder = String(dest || "").replace(/\\/g, "/").split("/").map((p) => p.trim())
         .filter((p) => p && p !== "." && p !== "..").join("/").slice(0, 200);
-      list.push({ fileId, name: String(name || "file").slice(0, 200), size: Number(size) || 0, mime: String(mime || "application/octet-stream").slice(0, 100), dest: folder, at: Date.now() });
+      list.push({ fileId, pieces: parts, name: String(name || "file").slice(0, 200), size: Number(size) || 0, mime: String(mime || "application/octet-stream").slice(0, 100), dest: folder, at: Date.now() });
       await save(inboxKey(who.prefix), list);
       res.json({ ok: true, queued: list.length });
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -237,6 +253,11 @@ function createDriveRouter(pool, onLogin = () => {}) {
     try {
       const d = await drive(req);
       if (!d) return res.status(401).json({ error: "Not a paired drive." });
+      const free = Number(req.query.free), maxFile = Number(req.query.maxFile) || 0;
+      if (Number.isSafeInteger(free) && free >= 0) {
+        const s = await load(spaceKey(d.prefix)); // saved only when it changes
+        if (!s || s.free !== free || s.maxFile !== maxFile) await save(spaceKey(d.prefix), { free, maxFile });
+      }
       const list = (await load(inboxKey(d.prefix))) || [];
       res.json({ files: list });
     } catch (e) { res.status(500).json({ error: e.message }); }
