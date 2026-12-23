@@ -4,7 +4,7 @@
 const fs = require("fs");
 const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadBucketCommand, HeadObjectCommand } = require("@aws-sdk/client-s3");
 const { Upload } = require("@aws-sdk/lib-storage");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const crypto = require("crypto");
 
 const PREFIX = (process.env.S3_PREFIX || "files/").replace(/^\/+/, "");
 const objectKey = (id) => PREFIX + id;
@@ -16,22 +16,24 @@ function readStore(name, envPrefix) {
   // Some S3-compatible hosts (e.g. CloudShare) only take a single PUT per file and reject
   // the SDK's default checksum header. SINGLE_PUT and NO_CHECKSUM turn those behaviours off.
   const noChecksum = env("NO_CHECKSUM") === "true";
-  const plain = { requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" };
-  const connect = (extra) => new S3Client({
-    endpoint,
-    region: env("REGION") || "us-east-1",
-    forcePathStyle: env("PATH_STYLE") !== "false",
-    credentials: { accessKeyId: env("ACCESS_KEY_ID"), secretAccessKey: env("SECRET_ACCESS_KEY") },
-    ...extra,
-  });
   return {
     name,
     bucket: env("BUCKET"),
     limitBytes: Number(env("LIMIT_GB") || 10) * 1024 * 1024 * 1024,
     singlePut: env("SINGLE_PUT") === "true",
     singlePutMaxBytes: Number(env("SINGLE_PUT_MAX_MB") || 100) * 1024 * 1024,
-    client: connect(noChecksum ? plain : {}),
-    signer: connect(plain), // a link can't carry a checksum of bytes nobody has seen yet
+    endpoint,
+    region: env("REGION") || "us-east-1",
+    pathStyle: env("PATH_STYLE") !== "false",
+    keyId: env("ACCESS_KEY_ID"),
+    secret: env("SECRET_ACCESS_KEY"),
+    client: new S3Client({
+      endpoint,
+      region: env("REGION") || "us-east-1",
+      forcePathStyle: env("PATH_STYLE") !== "false",
+      credentials: { accessKeyId: env("ACCESS_KEY_ID"), secretAccessKey: env("SECRET_ACCESS_KEY") },
+      ...(noChecksum ? { requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" } : {}),
+    }),
   };
 }
 
@@ -100,13 +102,24 @@ async function remove(storeName, id) {
   await s.client.send(new DeleteObjectCommand({ Bucket: s.bucket, Key: objectKey(id) }));
 }
 
-// Short-lived links that let an app move one file straight to or from the bucket. A link works
-// for that one file only and says nothing about the bucket's keys.
-function link(storeName, id, write, seconds = 3600) {
+// Lets an app move one file straight to or from the bucket: { url, headers } for a single PUT or
+// GET. The signature covers that one file and stops working after about 15 minutes; the bucket's
+// secret never leaves this server. (In headers, because CloudShare refuses signed links.)
+function pass(storeName, id, method) {
   const s = byName(storeName);
   if (!s) throw new Error("no such bucket " + storeName);
-  const what = { Bucket: s.bucket, Key: objectKey(id) };
-  return getSignedUrl(s.signer, write ? new PutObjectCommand(what) : new GetObjectCommand(what), { expiresIn: seconds });
+  const base = new URL(s.endpoint);
+  if (!s.pathStyle) base.hostname = s.bucket + "." + base.hostname;
+  const path = base.pathname.replace(/\/+$/, "") + (s.pathStyle ? "/" + s.bucket : "") + "/" + objectKey(id);
+  const time = new Date().toISOString().replace(/[-:]|\.\d+/g, ""), day = time.slice(0, 8);
+  const headers = { "x-amz-content-sha256": "UNSIGNED-PAYLOAD", "x-amz-date": time };
+  const signed = "host;x-amz-content-sha256;x-amz-date";
+  const request = [method, path, "", `host:${base.host}`, `x-amz-content-sha256:UNSIGNED-PAYLOAD`, `x-amz-date:${time}`, "", signed, "UNSIGNED-PAYLOAD"].join("\n");
+  const scope = `${day}/${s.region}/s3/aws4_request`;
+  const text = ["AWS4-HMAC-SHA256", time, scope, crypto.createHash("sha256").update(request).digest("hex")].join("\n");
+  const key = [day, s.region, "s3", "aws4_request"].reduce((k, part) => crypto.createHmac("sha256", k).update(part).digest(), "AWS4" + s.secret);
+  headers.Authorization = `AWS4-HMAC-SHA256 Credential=${s.keyId}/${scope}, SignedHeaders=${signed}, Signature=${crypto.createHmac("sha256", key).update(text).digest("hex")}`;
+  return { url: base.origin + path, headers };
 }
 // The size of a stored file, or null if it isn't there.
 async function size(storeName, id) {
@@ -116,4 +129,4 @@ async function size(storeName, id) {
   catch (err) { if (err.name === "NotFound" || err.$metadata?.httpStatusCode === 404) return null; throw err; }
 }
 
-module.exports = { link, size, enabled, check, put, get, remove, stores };
+module.exports = { pass, size, enabled, check, put, get, remove, stores };

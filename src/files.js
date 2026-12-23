@@ -397,8 +397,6 @@ function createFilesRouter(pool, signedIn) {
       if (!available(id, meta)) {
         return res.status(410).send("This file is no longer on the server. Ask the sender to resend it.");
       }
-      // Matrix Files fetches straight from the bucket.
-      if (req.query.direct && meta.stored) return res.redirect(302, await s3.link(meta.bucket || "1", id, false));
       res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(meta.filename)}`);
       if (hasLocalCopy(id, meta)) {
         return res.sendFile(filePath(id), { headers: { "Content-Type": meta.mimetype }, acceptRanges: true, dotfiles: "allow" });
@@ -464,13 +462,12 @@ function createFilesRouter(pool, signedIn) {
   });
 
   // ---- straight to the cloud (Matrix Files): the bytes never pass through this server ----
-  // Returns { fileId, url } to PUT the bytes to, or null when there's no bucket.
+  // Returns { fileId, url, headers } to PUT the bytes to, or null when there's no bucket.
   router.startDirect = async (size) => {
     if (!s3.enabled()) return null;
     const id = crypto.randomBytes(16).toString("hex"), bucket = bucketsByRoom()[0].name;
-    const url = await s3.link(bucket, id, true);
     await setMeta(id, { filename: "piece", mimetype: "application/octet-stream", size, createdAt: Date.now(), complete: false, direct: true, bucket });
-    return { fileId: id, url };
+    return { fileId: id, ...s3.pass(bucket, id, "PUT") };
   };
   // Is this file here, whole and [size] bytes? Checks the bucket itself for direct uploads.
   router.confirm = async (id, size) => {
@@ -482,6 +479,16 @@ function createFilesRouter(pool, signedIn) {
     bucketUsed.set(meta.bucket, (bucketUsed.get(meta.bucket) || 0) + size);
     return true;
   };
+
+  // How to fetch a stored file straight from the bucket: { url, headers }, or {} to use /download.
+  router.get("/:id/direct", async (req, res) => {
+    try {
+      const { id } = req.params, meta = ID_RE.test(id) ? await getMeta(id) : null;
+      if (!meta || !meta.complete) return res.status(410).json({ error: "gone" });
+      res.setHeader("Cache-Control", "no-store");
+      res.json(meta.stored ? s3.pass(meta.bucket || "1", id, "GET") : {});
+    } catch (err) { res.status(500).json({ error: "Server error" }); }
+  });
 
   router.removeFile = removeFile;
   return router;
