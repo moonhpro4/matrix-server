@@ -2,8 +2,9 @@
 // Bucket 1 uses S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (and S3_LIMIT_GB).
 // More buckets use the same names with S3_2_, S3_3_ ... in front.
 const fs = require("fs");
-const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadBucketCommand } = require("@aws-sdk/client-s3");
+const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadBucketCommand, HeadObjectCommand } = require("@aws-sdk/client-s3");
 const { Upload } = require("@aws-sdk/lib-storage");
+const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 
 const PREFIX = (process.env.S3_PREFIX || "files/").replace(/^\/+/, "");
 const objectKey = (id) => PREFIX + id;
@@ -15,19 +16,22 @@ function readStore(name, envPrefix) {
   // Some S3-compatible hosts (e.g. CloudShare) only take a single PUT per file and reject
   // the SDK's default checksum header. SINGLE_PUT and NO_CHECKSUM turn those behaviours off.
   const noChecksum = env("NO_CHECKSUM") === "true";
+  const plain = { requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" };
+  const connect = (extra) => new S3Client({
+    endpoint,
+    region: env("REGION") || "us-east-1",
+    forcePathStyle: env("PATH_STYLE") !== "false",
+    credentials: { accessKeyId: env("ACCESS_KEY_ID"), secretAccessKey: env("SECRET_ACCESS_KEY") },
+    ...extra,
+  });
   return {
     name,
     bucket: env("BUCKET"),
     limitBytes: Number(env("LIMIT_GB") || 10) * 1024 * 1024 * 1024,
     singlePut: env("SINGLE_PUT") === "true",
     singlePutMaxBytes: Number(env("SINGLE_PUT_MAX_MB") || 100) * 1024 * 1024,
-    client: new S3Client({
-      endpoint,
-      region: env("REGION") || "us-east-1",
-      forcePathStyle: env("PATH_STYLE") !== "false",
-      credentials: { accessKeyId: env("ACCESS_KEY_ID"), secretAccessKey: env("SECRET_ACCESS_KEY") },
-      ...(noChecksum ? { requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" } : {}),
-    }),
+    client: connect(noChecksum ? plain : {}),
+    signer: connect(plain), // a link can't carry a checksum of bytes nobody has seen yet
   };
 }
 
@@ -96,4 +100,20 @@ async function remove(storeName, id) {
   await s.client.send(new DeleteObjectCommand({ Bucket: s.bucket, Key: objectKey(id) }));
 }
 
-module.exports = { enabled, check, put, get, remove, stores };
+// Short-lived links that let an app move one file straight to or from the bucket. A link works
+// for that one file only and says nothing about the bucket's keys.
+function link(storeName, id, write, seconds = 3600) {
+  const s = byName(storeName);
+  if (!s) throw new Error("no such bucket " + storeName);
+  const what = { Bucket: s.bucket, Key: objectKey(id) };
+  return getSignedUrl(s.signer, write ? new PutObjectCommand(what) : new GetObjectCommand(what), { expiresIn: seconds });
+}
+// The size of a stored file, or null if it isn't there.
+async function size(storeName, id) {
+  const s = byName(storeName);
+  if (!s) return null;
+  try { return Number((await s.client.send(new HeadObjectCommand({ Bucket: s.bucket, Key: objectKey(id) }))).ContentLength); }
+  catch (err) { if (err.name === "NotFound" || err.$metadata?.httpStatusCode === 404) return null; throw err; }
+}
+
+module.exports = { link, size, enabled, check, put, get, remove, stores };

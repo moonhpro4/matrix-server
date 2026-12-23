@@ -99,10 +99,10 @@ function createFilesRouter(pool, signedIn) {
     await fs.promises.rm(filePath(id), { force: true });
     if (s3.enabled()) {
       const meta = await getMeta(id).catch(() => null);
-      if (meta && meta.stored) {
+      if (meta && (meta.stored || meta.direct)) {
         const where = meta.bucket || "1";
         try { await s3.remove(where, id); } catch (err) { console.error("bucket delete failed:", id, err.name || err.message); }
-        bucketUsed.set(where, Math.max(0, (bucketUsed.get(where) || 0) - meta.size));
+        if (meta.stored) bucketUsed.set(where, Math.max(0, (bucketUsed.get(where) || 0) - meta.size));
       }
     }
     await pool.query("DELETE FROM kv_store WHERE key = $1", [metaKey(id)]);
@@ -397,6 +397,8 @@ function createFilesRouter(pool, signedIn) {
       if (!available(id, meta)) {
         return res.status(410).send("This file is no longer on the server. Ask the sender to resend it.");
       }
+      // Matrix Files fetches straight from the bucket.
+      if (req.query.direct && meta.stored) return res.redirect(302, await s3.link(meta.bucket || "1", id, false));
       res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(meta.filename)}`);
       if (hasLocalCopy(id, meta)) {
         return res.sendFile(filePath(id), { headers: { "Content-Type": meta.mimetype }, acceptRanges: true, dotfiles: "allow" });
@@ -460,6 +462,26 @@ function createFilesRouter(pool, signedIn) {
       res.status(500).json({ error: err.message });
     }
   });
+
+  // ---- straight to the cloud (Matrix Files): the bytes never pass through this server ----
+  // Returns { fileId, url } to PUT the bytes to, or null when there's no bucket.
+  router.startDirect = async (size) => {
+    if (!s3.enabled()) return null;
+    const id = crypto.randomBytes(16).toString("hex"), bucket = bucketsByRoom()[0].name;
+    const url = await s3.link(bucket, id, true);
+    await setMeta(id, { filename: "piece", mimetype: "application/octet-stream", size, createdAt: Date.now(), complete: false, direct: true, bucket });
+    return { fileId: id, url };
+  };
+  // Is this file here, whole and [size] bytes? Checks the bucket itself for direct uploads.
+  router.confirm = async (id, size) => {
+    const meta = ID_RE.test(String(id)) ? await getMeta(id) : null;
+    if (!meta || meta.size !== size) return false;
+    if (meta.complete) return true;
+    if (!meta.direct || (await s3.size(meta.bucket, id)) !== size) return false;
+    await setMeta(id, { ...meta, complete: true, stored: true });
+    bucketUsed.set(meta.bucket, (bucketUsed.get(meta.bucket) || 0) + size);
+    return true;
+  };
 
   router.removeFile = removeFile;
   return router;
