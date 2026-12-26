@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const express = require("express");
 const kvdb = require("./kvdb");
 const { purgeAccount, parseIdentity } = require("./accounts");
+const { hashPassword, userJson, parseLoose } = require("./session");
 
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const TOKEN_DAYS = 7;
@@ -149,6 +150,26 @@ function createAdminRouter(pool, removeFile) {
       }
       res.json({ ok: true, banned: !!req.body.banned });
     } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Set a new password for an account (the admin never sees the old one; nobody can).
+  // The account can log in with the new password right away; its other sessions stop.
+  router.post("/setpassword", async (req, res) => {
+    try {
+      const who = parseIdentity(req.body && req.body.identity);
+      if (!who) return res.status(400).json({ error: "Use username@subdomain." });
+      const newPassword = String((req.body && req.body.newPassword) || "");
+      if (newPassword.length < 6) return res.status(400).json({ error: "New password must be at least 6 characters." });
+      const raw = await kvdb.get(pool, "user:" + who.prefix);
+      if (!raw) return res.status(404).json({ error: "No such account." });
+      const u = parseLoose(raw);
+      if (!u || !u.username) return res.status(500).json({ error: "Unexpected account record." });
+      await kvdb.put(pool, "user:" + who.prefix, userJson({ ...u, passwordHash: hashPassword(newPassword) }));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("POST /admin/setpassword error:", err);
       res.status(500).json({ error: err.message });
     }
   });

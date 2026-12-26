@@ -312,4 +312,4 @@ function createSessions(pool) {
   return { router, check, guardKv, signedIn, hideSecrets, afterMessage, start, whoIs, user, locked: LOCKED };
 }
 
-module.exports = { createSessions, parseLoose };
+module.exports = { createSessions, parseLoose, hashPassword, userJson };
